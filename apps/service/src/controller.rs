@@ -19,6 +19,9 @@ use crate::{conflicts, error, info, scm, store, warn};
 
 /// Cakisan bir arac calistigi surece listenin yenilenme araligi (arac kapaninca uyari kalksin).
 const CONFLICT_POLL: Duration = Duration::from_secs(2);
+/// Motor acilamazsa (or. baska bir arac WinDivert'i tutuyor) yeniden deneme araligi ve sayisi.
+const RETRY_EVERY: Duration = Duration::from_secs(4);
+const RETRY_ATTEMPTS: u32 = 45;
 
 pub struct Controller {
     inner: Mutex<Inner>,
@@ -30,6 +33,8 @@ pub struct Controller {
     update: Mutex<UpdateStatus>,
     /// Cakisma izleyicisi calisiyor mu (yalnizca liste doluyken calisir).
     conflict_watch: AtomicBool,
+    /// Motor acilamadiginda yeniden deneyen is parcacigi calisiyor mu.
+    retrying: AtomicBool,
 }
 
 struct Inner {
@@ -41,6 +46,8 @@ struct Inner {
     subscribers: Vec<(u64, SyncSender<ServerMessage>)>,
     /// Bagli arayuz surecleri: (istemci, Windows oturumu, tepsi mi).
     ui_clients: Vec<(u64, u32, bool)>,
+    /// Kullanici (ya da otomatik baglanma) motorun acik olmasini istiyor mu.
+    want_on: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -64,6 +71,7 @@ impl Controller {
                 conflicts: Vec::new(),
                 subscribers: Vec::new(),
                 ui_clients: Vec::new(),
+                want_on: false,
             }),
             tx,
             exe_dir,
@@ -72,6 +80,7 @@ impl Controller {
             updater: Updater::new(),
             update: Mutex::new(UpdateStatus::default()),
             conflict_watch: AtomicBool::new(false),
+            retrying: AtomicBool::new(false),
         });
         (ctrl, rx)
     }
@@ -119,6 +128,9 @@ impl Controller {
                 inner.status.since_ms = None;
                 let status = inner.status.clone();
                 broadcast(&mut inner, Event::Engine { status });
+                if inner.want_on {
+                    self.schedule_retry();
+                }
             }
             EngineMsg::DnsHealth { ok } => {
                 if inner.status.state != EngineState::On {
@@ -133,6 +145,8 @@ impl Controller {
                     });
                 if ok {
                     info!("Şifreli DNS yeniden erişilebilir.");
+                    // Kesinti sirasinda sistem DNS'inden onbellege giren yanitlari at.
+                    crate::dns::flush::flush_system_cache();
                 } else {
                     warn!("Şifreli DNS'e ulaşılamıyor; sistem DNS'ine düşüldü.");
                 }
@@ -304,10 +318,53 @@ impl Controller {
 
     pub fn connect(&self) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
+        inner.want_on = true;
         self.start_engine(&mut inner)
     }
 
     fn start_engine(&self, inner: &mut Inner) -> Result<(), String> {
+        let result = self.try_start_engine(inner, false);
+        if result.is_err() && inner.want_on {
+            self.schedule_retry();
+        }
+        result
+    }
+
+    /// Motor acilamadiysa bir sure araliklarla yeniden dener. Acilista eski GoodbyeDPI gibi bir
+    /// arac WinDivert'i tutuyorsa motor o kapaninca kendiliginden acilir; kullanici "Bağlan"a
+    /// basmak zorunda kalmaz.
+    fn schedule_retry(&self) {
+        if self.retrying.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.me.clone();
+        let spawned = std::thread::Builder::new().name("yeniden-dene".into()).stack_size(128 * 1024).spawn(move || {
+            for attempt in 1..=RETRY_ATTEMPTS {
+                std::thread::sleep(RETRY_EVERY);
+                let Some(ctrl) = me.upgrade() else { return };
+                let mut inner = ctrl.inner.lock().unwrap();
+                if !inner.want_on || inner.status.state != EngineState::Error {
+                    break;
+                }
+                if ctrl.try_start_engine(&mut inner, true).is_ok() {
+                    info!("Motor {attempt}. yeniden denemede açıldı.");
+                    break;
+                }
+                if attempt == RETRY_ATTEMPTS {
+                    warn!("Motor yeniden denemelerde de açılamadı; Bağlan'a basınca tekrar denenir.");
+                }
+            }
+            if let Some(ctrl) = me.upgrade() {
+                ctrl.retrying.store(false, Ordering::SeqCst);
+            }
+        });
+        if spawned.is_err() {
+            self.retrying.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// `retry`: arka plandaki yeniden deneme; "Başlatılıyor" duyurulmaz, hata gunluge yazilmaz.
+    fn try_start_engine(&self, inner: &mut Inner, retry: bool) -> Result<(), String> {
         if let Some(engine) = inner.engine.take() {
             engine.stop();
         }
@@ -336,15 +393,17 @@ impl Controller {
 
         self.set_conflicts(inner, conflicts::scan());
 
-        inner.status = EngineStatus {
-            state: EngineState::Starting,
-            message: None,
-            since_ms: None,
-            method_name: method.name.clone(),
-            dns_name: dns.display_name(),
-        };
-        let status = inner.status.clone();
-        broadcast(inner, Event::Engine { status });
+        if !retry {
+            inner.status = EngineStatus {
+                state: EngineState::Starting,
+                message: None,
+                since_ms: None,
+                method_name: method.name.clone(),
+                dns_name: dns.display_name(),
+            };
+            let status = inner.status.clone();
+            broadcast(inner, Event::Engine { status });
+        }
 
         let result = match engine_loop::start(&self.exe_dir, processor, dns_setup, self.tx.clone()) {
             Ok(engine) => {
@@ -355,7 +414,13 @@ impl Controller {
                 Ok(())
             }
             Err(e) => {
-                error!("Motor başlatılamadı: {e}");
+                if retry && inner.status.message.as_deref() == Some(e.as_str()) {
+                    // Ayni hata: arayuze yeniden duyurmaya gerek yok.
+                    return Err(e);
+                }
+                if !retry {
+                    error!("Motor başlatılamadı: {e}");
+                }
                 inner.status.state = EngineState::Error;
                 inner.status.message = Some(e.clone());
                 Err(e)
@@ -368,6 +433,7 @@ impl Controller {
 
     pub fn disconnect(&self) {
         let mut inner = self.inner.lock().unwrap();
+        inner.want_on = false;
         if let Some(engine) = inner.engine.take() {
             engine.stop();
             info!("Motor durduruldu.");
@@ -461,6 +527,7 @@ impl Controller {
 
     pub fn shutdown(&self) {
         let mut inner = self.inner.lock().unwrap();
+        inner.want_on = false;
         if let Some(engine) = inner.engine.take() {
             engine.stop();
         }

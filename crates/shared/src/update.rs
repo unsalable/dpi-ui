@@ -172,6 +172,12 @@ pub fn pick(current: &Version, releases: &[Release], include_prerelease: bool) -
 }
 
 /// Indirme adresleri yalnizca GitHub'a gidebilir (yonlendirmeler dahil).
+/// GitHub yayin akisindaki (releases.atom) etiketler, akistaki sirayla. API'nin saatlik siniri
+/// ortak IP'li hatlarda (mobil, CGNAT) dolunca 403 doner; akis bu sinira takilmaz.
+pub fn feed_tags(feed: &str) -> Vec<&str> {
+    feed.split("releases/tag/").skip(1).filter_map(|s| s.split(['"', '<']).next()).filter(|t| !t.is_empty()).collect()
+}
+
 pub fn allowed_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     h == "api.github.com"

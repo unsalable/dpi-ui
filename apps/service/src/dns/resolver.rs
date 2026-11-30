@@ -3,7 +3,9 @@
 //! Akis: sorgu (motor yakaladi, gonderilmedi) -> yerel ad / VPN / onbellek kontrolu
 //! -> DoH -> yanit gelen paket olarak enjekte edilir. Her basarisizlikta guvenli
 //! taraf: orijinal sorgu oldugu gibi gonderilir (sistem DNS'i), internet kesilmez.
-//! Ust uste 3 hatada 30 sn boyunca dogrudan sistem DNS'ine birakilir.
+//! Secili sunucu ust uste 3 kez yanit vermezse 30 sn boyunca yedek sifreli sunucu
+//! kullanilir; o da yoksa ya da yanit vermezse sistem DNS'ine birakilir. Sistem DNS'i
+//! engelli sitelere yanlis yanit dondurdugu icin yedek sunucu once gelir.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -18,7 +20,7 @@ use super::doh::DohClient;
 use super::message;
 use super::vpn::VpnDetector;
 
-const WORKERS: usize = 2;
+const WORKERS: usize = 4;
 const QUEUE: usize = 256;
 const CACHE_ENTRIES: usize = 1024;
 const FAILS_BEFORE_DEGRADE: u32 = 3;
@@ -45,17 +47,50 @@ pub struct Options {
     pub skip_on_vpn: bool,
 }
 
+#[derive(Default)]
 struct Health {
     fails: u32,
     degraded_until: Option<Instant>,
-    healthy: bool,
+}
+
+/// Bir sifreli DNS sunucusu ve kendi sagligi.
+struct Upstream {
+    client: DohClient,
+    health: Mutex<Health>,
+}
+
+impl Upstream {
+    fn new(client: DohClient) -> Self {
+        Self { client, health: Mutex::new(Health::default()) }
+    }
+
+    fn degraded(&self, now: Instant) -> bool {
+        self.health.lock().unwrap().degraded_until.is_some_and(|u| now < u)
+    }
+
+    fn record(&self, ok: bool) {
+        let mut h = self.health.lock().unwrap();
+        if ok {
+            h.fails = 0;
+            h.degraded_until = None;
+        } else {
+            h.fails += 1;
+            if h.fails >= FAILS_BEFORE_DEGRADE {
+                h.degraded_until = Some(Instant::now() + DEGRADE_FOR);
+                h.fails = 0;
+                self.client.reset();
+            }
+        }
+    }
 }
 
 struct Shared {
     handle: Arc<Handle>,
-    client: DohClient,
+    /// Once secili sunucu, sonra (varsa) yedek.
+    upstreams: Vec<Upstream>,
     cache: Mutex<Cache>,
-    health: Mutex<Health>,
+    /// Son bildirilen durum: sifreli DNS yanit verebiliyor mu?
+    healthy: Mutex<bool>,
     vpn: VpnDetector,
     stats: Arc<DnsStats>,
     opts: Options,
@@ -68,14 +103,14 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    pub fn start(handle: Arc<Handle>, client: DohClient, opts: Options, on_health: HealthCallback) -> Self {
+    pub fn start(handle: Arc<Handle>, client: DohClient, backup: Option<DohClient>, opts: Options, on_health: HealthCallback) -> Self {
         let (tx, rx) = sync_channel::<DnsJob>(QUEUE);
         let stats = Arc::new(DnsStats::default());
         let shared = Arc::new(Shared {
             handle,
-            client,
+            upstreams: std::iter::once(client).chain(backup).map(Upstream::new).collect(),
             cache: Mutex::new(Cache::new(CACHE_ENTRIES)),
-            health: Mutex::new(Health { fails: 0, degraded_until: None, healthy: true }),
+            healthy: Mutex::new(true),
             vpn: VpnDetector::default(),
             stats: stats.clone(),
             opts,
@@ -133,61 +168,56 @@ fn handle_job(s: &Shared, job: DnsJob) {
         return inject(s, &job, &ip, payload, &resp, q.udp_size);
     }
 
-    if let Some(until) = s.health.lock().unwrap().degraded_until {
-        if now < until {
-            return pass_through(s, &job);
-        }
-    }
-
     // DoH'ta onbellek dostu olsun diye kimlik 0 gonderilir (RFC 8484 4.1).
     let mut upstream = payload.to_vec();
     message::set_id(&mut upstream, 0);
-    match s.client.resolve(&upstream) {
-        Ok(mut resp) if resp.len() >= 12 => {
-            record_health(s, true);
-            let ttl = match message::rcode(&resp) {
-                Some(0) => message::min_answer_ttl(&resp).unwrap_or(NEGATIVE_TTL),
-                Some(3) => NEGATIVE_TTL,
-                _ => 0,
-            };
-            if ttl > 0 {
-                s.cache.lock().unwrap().put(&q.name, q.qtype, q.qclass, &resp, ttl, now);
-            }
-            message::set_id(&mut resp, q.id);
-            inject(s, &job, &ip, payload, &resp, q.udp_size);
+    let mut tried = false;
+    for u in &s.upstreams {
+        if u.degraded(now) {
+            continue;
         }
-        Ok(_) | Err(_) => {
-            s.stats.failures.fetch_add(1, Ordering::Relaxed);
-            record_health(s, false);
-            if s.opts.fallback_to_system {
-                pass_through(s, &job);
+        tried = true;
+        match u.client.resolve(&upstream) {
+            Ok(mut resp) if resp.len() >= 12 => {
+                u.record(true);
+                report_health(s, true);
+                let ttl = match message::rcode(&resp) {
+                    Some(0) => message::min_answer_ttl(&resp).unwrap_or(NEGATIVE_TTL),
+                    Some(3) => NEGATIVE_TTL,
+                    _ => 0,
+                };
+                if ttl > 0 {
+                    s.cache.lock().unwrap().put(&q.name, q.qtype, q.qclass, &resp, ttl, now);
+                }
+                message::set_id(&mut resp, q.id);
+                return inject(s, &job, &ip, payload, &resp, q.udp_size);
             }
-            // Geri dusme kapaliysa sorgu yanitsiz kalir; istemci yeniden dener.
+            Ok(_) | Err(_) => u.record(false),
         }
     }
+    if tried {
+        s.stats.failures.fetch_add(1, Ordering::Relaxed);
+    }
+    // Hicbir sifreli sunucu yanit vermedi. Tek seferlik hatada degil, hepsi beklemeye
+    // alininca "ulasilamiyor" bildirilir.
+    let later = Instant::now();
+    if s.upstreams.iter().all(|u| u.degraded(later)) {
+        report_health(s, false);
+    }
+    if s.opts.fallback_to_system {
+        pass_through(s, &job);
+    }
+    // Geri dusme kapaliysa sorgu yanitsiz kalir; istemci yeniden dener.
 }
 
-fn record_health(s: &Shared, ok: bool) {
-    let mut h = s.health.lock().unwrap();
-    let was = h.healthy;
-    if ok {
-        h.fails = 0;
-        h.degraded_until = None;
-        h.healthy = true;
-    } else {
-        h.fails += 1;
-        if h.fails >= FAILS_BEFORE_DEGRADE {
-            h.degraded_until = Some(Instant::now() + DEGRADE_FOR);
-            h.healthy = false;
-            h.fails = 0;
-            s.client.reset();
-        }
+fn report_health(s: &Shared, ok: bool) {
+    let mut h = s.healthy.lock().unwrap();
+    if *h == ok {
+        return;
     }
-    let now = h.healthy;
+    *h = ok;
     drop(h);
-    if was != now {
-        (s.on_health)(now);
-    }
+    (s.on_health)(ok);
 }
 
 /// Yaniti, sorgunun adres/portlari ters cevrilmis gelen UDP paketi olarak enjekte eder.

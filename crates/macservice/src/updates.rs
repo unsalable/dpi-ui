@@ -173,7 +173,7 @@ pub fn pick_from_feed(current: &Version, include_prerelease: bool) -> Result<Opt
 
 /// Atom akisindaki yayin etiketleri (siralari korunur).
 pub(crate) fn feed_tags(feed: &str) -> Vec<&str> {
-    feed.split("releases/tag/").skip(1).filter_map(|s| s.split(['"', '<']).next()).filter(|t| !t.is_empty()).collect()
+    update::feed_tags(feed)
 }
 
 /// Manifesti dogrular, paketi indirir ve denetler. Paket `dir` icinde durur.
