@@ -1,7 +1,7 @@
 //! Servisin merkezi durumu: ayar, motor, ogrenilenler ve abone istemciler.
 //! Tum degisiklikler buradan gecer; arayuzler yalnizca istek gonderir.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
@@ -15,7 +15,10 @@ use shared::update::{UpdateState, UpdateStatus};
 
 use crate::engine_loop::{self, EngineMsg, RunningEngine};
 use crate::updater::{self, UiSession, Updater};
-use crate::{conflicts, error, info, scm, store, warn};
+use crate::{conflicts, error, info, scm, search, store, warn};
+
+/// "En iyi yontemi bul" calistiricisi (testlerde sahte islev verilebilir).
+type Searcher = Arc<dyn Fn(&Path, &AppConfig, bool) -> Result<search::Outcome, String> + Send + Sync>;
 
 /// Cakisan bir arac calistigi surece listenin yenilenme araligi (arac kapaninca uyari kalksin).
 const CONFLICT_POLL: Duration = Duration::from_secs(2);
@@ -35,6 +38,9 @@ pub struct Controller {
     conflict_watch: AtomicBool,
     /// Motor acilamadiginda yeniden deneyen is parcacigi calisiyor mu.
     retrying: AtomicBool,
+    /// "En iyi yontemi bul" calisiyor mu.
+    searching: AtomicBool,
+    searcher: Searcher,
 }
 
 struct Inner {
@@ -56,6 +62,10 @@ pub fn now_ms() -> u64 {
 
 impl Controller {
     pub fn new(exe_dir: PathBuf, as_service: bool) -> (Arc<Self>, Receiver<EngineMsg>) {
+        Self::with_searcher(exe_dir, as_service, Arc::new(search::run))
+    }
+
+    fn with_searcher(exe_dir: PathBuf, as_service: bool, searcher: Searcher) -> (Arc<Self>, Receiver<EngineMsg>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let config = store::load_config();
         // Arayuze giden mesajlar (hata, uyari, yontem adi) ayarli dilde olur.
@@ -81,6 +91,8 @@ impl Controller {
             update: Mutex::new(UpdateStatus::default()),
             conflict_watch: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
+            searching: AtomicBool::new(false),
+            searcher,
         });
         (ctrl, rx)
     }
@@ -212,9 +224,7 @@ impl Controller {
                 Some(Err(message)) => Response::Error { message },
                 _ => Response::Ok,
             },
-            Request::FindMethod => Response::Error {
-                message: t!("Bu özellik yalnızca Mac sürümünde var.", "This feature is only in the Mac version."),
-            },
+            Request::FindMethod => self.find_method(),
             Request::BenchDns => Response::DnsBench {
                 results: crate::dns::bench::run_all()
                     .into_iter()
@@ -472,6 +482,79 @@ impl Controller {
         Ok(())
     }
 
+    /// Hazir yontemleri bu hatta dener; engel varsa en iyisini secip kaydeder.
+    pub fn find_method(&self) -> Response {
+        if self.searching.swap(true, Ordering::SeqCst) {
+            return Response::Error {
+                message: t!("Yöntem araması zaten sürüyor.", "A method search is already running."),
+            };
+        }
+        let result = self.run_find_method();
+        self.searching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn run_find_method(&self) -> Response {
+        let (cfg, was_on) = {
+            let mut inner = self.inner.lock().unwrap();
+            let was_on = inner.engine.is_some();
+            if let Some(engine) = inner.engine.take() {
+                engine.stop();
+            }
+            (inner.config.clone(), was_on)
+        };
+
+        let out = match (self.searcher)(&self.exe_dir, &cfg, shared::i18n::english()) {
+            Ok(out) => out,
+            Err(message) => {
+                let mut inner = self.inner.lock().unwrap();
+                if was_on && inner.want_on && inner.engine.is_none() {
+                    let _ = self.start_engine(&mut inner);
+                }
+                return Response::Error { message };
+            }
+        };
+
+        let summary: Vec<String> = out.trials.iter().map(|t| format!("{} {}/{}", t.id, t.opened, t.total)).collect();
+        info!("Yöntem araması: yöntemsiz {}/{}, {}", out.baseline, search::TARGETS.len(), summary.join(", "));
+        if !out.online && out.baseline == 0 && out.best().is_none() {
+            let mut inner = self.inner.lock().unwrap();
+            if was_on && inner.want_on && inner.engine.is_none() {
+                let _ = self.start_engine(&mut inner);
+            }
+            return Response::Error {
+                message: t!("İnternete ulaşılamadı; bağlantını kontrol et.", "Couldn't reach the internet; check your connection."),
+            };
+        }
+
+        let blocked = out.blocked();
+        let best = if blocked { out.best().map(|t| t.id.clone()) } else { None };
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(id) = &best {
+                inner.config.method = id.clone();
+                if let Err(e) = store::save_config(&inner.config) {
+                    if was_on && inner.want_on && inner.engine.is_none() {
+                        let _ = self.start_engine(&mut inner);
+                    }
+                    return Response::Error {
+                        message: t!("Ayarlar kaydedilemedi: {e}", "Couldn't save the settings: {e}"),
+                    };
+                }
+                inner.status.method_name = inner.config.active_method().name;
+                let config = inner.config.clone();
+                broadcast(&mut inner, Event::Config { config: Box::new(config) });
+            }
+            if was_on && inner.want_on && inner.engine.is_none() {
+                let _ = self.start_engine(&mut inner);
+            } else if best.is_some() {
+                let status = inner.status.clone();
+                broadcast(&mut inner, Event::Engine { status });
+            }
+        }
+        Response::MethodSearch { best, blocked, results: out.trials }
+    }
+
     fn edit_learned(&self, f: impl FnOnce(&mut Vec<LearnedHost>)) {
         let mut inner = self.inner.lock().unwrap();
         f(&mut inner.learned);
@@ -597,6 +680,77 @@ mod tests {
         }
         assert!(cleared, "arac kapaninca bos liste duyurulmali");
         assert!(ctrl.snapshot().conflicts.iter().all(|c| c.pid != pid));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_method_handles_offline_unblocked_and_winning_method() {
+        use shared::ipc::MethodTrial;
+
+        let dir = std::env::temp_dir().join(format!("gdpi3-find-method-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("GDPI3_DATA_DIR");
+        // SAFETY: Bu test dizisinde GDPI3_DATA_DIR yalnizca burada degistirilir.
+        unsafe { std::env::set_var("GDPI3_DATA_DIR", &dir) };
+
+        // 1. Internet yok: hata doner, yontem degismez.
+        let (offline, _rx) = Controller::with_searcher(
+            dir.clone(),
+            false,
+            Arc::new(|_, _, _| Ok(search::Outcome { baseline: 0, online: false, trials: Vec::new() })),
+        );
+        let r = offline.handle(Request::FindMethod, None);
+        assert!(matches!(&r, Response::Error { message } if message.contains("İnternet")), "{r:?}");
+        assert_eq!(offline.config().method, "default");
+
+        // 2. Engel yok: yontem degismez.
+        let (open, _rx) = Controller::with_searcher(
+            dir.clone(),
+            false,
+            Arc::new(|_, _, _| Ok(search::Outcome { baseline: search::TARGETS.len() as u32, online: true, trials: Vec::new() })),
+        );
+        let Response::MethodSearch { best, blocked, .. } = open.handle(Request::FindMethod, None) else { panic!("sonuc yok") };
+        assert!(!blocked && best.is_none());
+        assert_eq!(open.config().method, "default");
+
+        // 3. Engel var: en iyi yontem secilir, kaydedilir ve abonelere duyurulur.
+        let (ctrl, _rx) = Controller::with_searcher(
+            dir.clone(),
+            false,
+            Arc::new(|_, _, _| {
+                Ok(search::Outcome {
+                    baseline: 0,
+                    online: true,
+                    trials: vec![
+                        MethodTrial { id: "default".into(), name: "Varsayılan".into(), opened: 0, total: 4 },
+                        MethodTrial { id: "fakesplit5".into(), name: "Bölünmüş sahte".into(), opened: 4, total: 4 },
+                    ],
+                })
+            }),
+        );
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        ctrl.handle(Request::Subscribe, Some((1, &tx)));
+        let Response::MethodSearch { best, blocked, results } = ctrl.handle(Request::FindMethod, None) else { panic!("sonuc yok") };
+        assert!(blocked);
+        assert_eq!(best.as_deref(), Some("fakesplit5"));
+        assert_eq!(results.len(), 2);
+        assert_eq!(ctrl.config().method, "fakesplit5");
+        assert_eq!(store::load_config().method, "fakesplit5");
+        assert!(matches!(rx.try_recv(), Ok(ServerMessage::Event { event: Event::Config { config } }) if config.method == "fakesplit5"));
+
+        // 4. Arama surerken ikinci istek reddedilir.
+        ctrl.searching.store(true, Ordering::SeqCst);
+        let busy = ctrl.handle(Request::FindMethod, None);
+        ctrl.searching.store(false, Ordering::SeqCst);
+        assert!(matches!(&busy, Response::Error { .. }), "{busy:?}");
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("GDPI3_DATA_DIR", v),
+                None => std::env::remove_var("GDPI3_DATA_DIR"),
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
