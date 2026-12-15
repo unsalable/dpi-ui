@@ -621,6 +621,10 @@ fn summaries() {
     assert_eq!(presets::DISORDER.config().short_summary(true), "reverse-order split +1 overlap");
     assert_eq!(presets::isp("turktelekom").recommended().id, "disorder");
     assert_eq!(presets::isp("bilinmeyen").id, "general");
+    assert!(
+        presets::isp("general").methods.iter().filter_map(|id| presets::method(id)).any(|m| !m.config().split_tls),
+        "Genel listesinde gercek istegi bolmeyen bir yontem de bulunmali"
+    );
     for isp in presets::ISPS {
         for m in isp.methods {
             assert!(presets::method(m).is_some(), "{} icinde bilinmeyen yontem {m}", isp.id);

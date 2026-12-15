@@ -269,15 +269,29 @@ mod tests {
         h.app.set_depth(2);
         h.app.set_sub(1);
         h.advance(600);
-        h.click(200.0, 451.0);
+        h.click(200.0, 519.0);
         h.advance(500);
         assert_eq!(picked.get(), -1, "daha goster satiri yontem secmemeli");
-        h.click(200.0, 450.0 + 44.0 * 2.0);
+        h.click(200.0, 518.0 + 44.0 * 2.0);
         assert_eq!(picked.get(), 6, "acilan listenin ucuncu satiri (MD5 + TTL 3) secilmeli");
         h.advance(500);
         // Secim asagidaki listeye gecince ustteki aciklama kapanir; ikinci satir yukari kayar.
-        h.click(200.0, 217.0);
+        h.click(200.0, 285.0);
         assert_eq!(picked.get(), 1, "ustteki ikinci satir (Sahte TTL 4) secilmeli");
+    }
+
+    /// Windows'ta da "En iyi yontemi bul" satiri gorunur ve tiklaninca aramayi baslatir.
+    #[test]
+    fn find_method_button_triggers_search_on_windows() {
+        let mut h = Harness::new(1.0);
+        gallery::sample(&h, EngineState::Off);
+        let (calls, f) = counter();
+        h.state().on_find_method(f);
+        h.app.set_depth(2);
+        h.app.set_sub(1);
+        h.advance(600);
+        h.click(200.0, 125.0);
+        assert_eq!(calls.get(), 1, "En iyi yontemi bul satiri geri cagrisini tetiklemeli");
     }
 
     /// Secim degisince isaret yeni satirda soldan saga cizilir (bir anda belirmez), eskisi kaybolur.
@@ -353,8 +367,8 @@ mod tests {
         h.frame();
         let row_top = |h: &mut Harness| -> f32 {
             // Sahte TTL 4 satirinin basligi: y ekseninde ilk acik renkli nokta (x=40).
-            let mut y = 200.0;
-            while y < 300.0 {
+            let mut y = 270.0;
+            while y < 360.0 {
                 let (r, _, _) = h.pixel(40.0, y);
                 if r > 150 {
                     return y;
@@ -799,7 +813,7 @@ mod gallery {
                 app.global::<AppState>().set_method_index(i);
             }
         });
-        h.click(200.0, 451.0);
+        h.click(200.0, 519.0);
         let (w, hh) = h.size();
         let mut opening = Vec::new();
         for i in 0..24 {
@@ -812,7 +826,7 @@ mod gallery {
         strip("list-method-opening", &opening, w, hh, (0, 360, w, 280));
         h.advance(200);
         h.shot("list-method-open");
-        h.click(200.0, 247.0);
+        h.click(200.0, 315.0);
         h.advance(110);
         h.shot("list-method-switching");
         h.advance(500);

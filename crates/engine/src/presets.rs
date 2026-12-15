@@ -266,7 +266,7 @@ pub const ISPS: &[Isp] = &[
         name_en: "General",
         description: "Sağlayıcıya özel ayar yok; genel yöntemler listelenir.",
         description_en: "No ISP-specific settings; general methods are listed.",
-        methods: &["default", "fixedttl", "disorder", "ttl3split", "checksum", "split"],
+        methods: &["default", "fixedttl", "disorder", "fakesplit5", "ttl3split", "checksum", "split"],
     },
     Isp {
         id: "turktelekom",

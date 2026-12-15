@@ -803,7 +803,7 @@ impl Ctx {
         });
     }
 
-    /// Mac: yontemleri bu hatta dener; servis en iyisini secip kaydeder (ayar olayi gelir).
+    /// Yontemleri bu hatta dener; servis en iyisini secip kaydeder (ayar olayi gelir).
     fn find_method(&self) {
         let (Some(app), Some(client)) = (self.ui(), self.client()) else { return };
         if app.global::<AppState>().get_find_running() {
