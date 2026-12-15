@@ -5,12 +5,14 @@
 //! Baslangic (bootstrap) IP'lerine dogrudan TLS ile baglanir; SNI ve sertifika
 //! dogrulamasi DoH sunucusunun adiyla yapilir, yani DNS cozumlemesine gerek yoktur.
 //! En fazla 4 bagli baglanti havuzda tutulur; kopan baglanti sessizce yenilenir.
+//! Mobil aglarda (CGNAT) bos baglanti sessizce dusurulur: havuzdaki baglanti kisa
+//! sure sonra eskimis sayilir ve ilk denemede kisa okuma suresi kullanilir.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -18,6 +20,10 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 const POOL: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Havuzdaki baglanti bu kadar bos kaldiysa kullanilmaz (CGNAT esleme suresi kisa olabilir).
+const POOL_IDLE: Duration = Duration::from_secs(20);
+/// Havuzdan alinan baglantida yanit bu surede gelmezse yeni baglanti denenir.
+const POOLED_READ_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 
@@ -38,7 +44,7 @@ pub struct DohClient {
     next: AtomicUsize,
     tls: Arc<ClientConfig>,
     server_name: ServerName<'static>,
-    pool: Mutex<Vec<Conn>>,
+    pool: Mutex<Vec<(Conn, Instant)>>,
 }
 
 impl DohClient {
@@ -101,9 +107,13 @@ impl DohClient {
         let mut last = String::from("bağlantı kurulamadı");
         for attempt in 0..3 {
             // Ilk deneme havuzdan; havuzdaki baglanti sunucuca kapatilmis olabilir.
-            let pooled = if attempt == 0 { self.pool.lock().unwrap().pop() } else { None };
+            let pooled = if attempt == 0 { self.take_pooled() } else { None };
+            let reused = pooled.is_some();
             let mut conn = match pooled {
-                Some(c) => c,
+                Some(c) => {
+                    let _ = c.sock.set_read_timeout(Some(POOLED_READ_TIMEOUT));
+                    c
+                }
                 None => match self.connect() {
                     Ok(c) => c,
                     Err(e) => {
@@ -114,10 +124,13 @@ impl DohClient {
             };
             match self.exchange(&mut conn, query) {
                 Ok((body, keep)) => {
+                    if reused {
+                        let _ = conn.sock.set_read_timeout(Some(IO_TIMEOUT));
+                    }
                     if keep {
                         let mut pool = self.pool.lock().unwrap();
                         if pool.len() < POOL {
-                            pool.push(conn);
+                            pool.push((conn, Instant::now()));
                         }
                     }
                     return Ok(body);
@@ -126,6 +139,13 @@ impl DohClient {
             }
         }
         Err(last)
+    }
+
+    /// Havuzdan en son kullanilan, eskimemis baglantiyi alir; eskimisleri atar.
+    fn take_pooled(&self) -> Option<Conn> {
+        let mut pool = self.pool.lock().unwrap();
+        pool.retain(|(_, at)| at.elapsed() < POOL_IDLE);
+        pool.pop().map(|(c, _)| c)
     }
 
     /// Havuzu bosaltir (ag degisince eski baglantilar oluk olabilir).

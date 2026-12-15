@@ -298,13 +298,24 @@ fn clear_failed() {
 /// Denetler, gerekirse indirir ve dogrular. `progress` ara durumlari (indirme yuzdesi) alir.
 pub fn check_and_download(current: &Version, beta: bool, progress: &mut dyn FnMut(UpdateState)) -> Result<UpdateState, String> {
     let current = current.clone();
-    let json = https::get(update::RELEASES_API, "application/vnd.github+json", 4 * 1024 * 1024, &mut |_, _| {})?;
-    let releases: Vec<Release> = serde_json::from_slice(&json).map_err(|e| t!("sürüm listesi okunamadı: {e}", "couldn't read the release list: {e}"))?;
+    let found = match https::get(update::RELEASES_API, "application/vnd.github+json", 4 * 1024 * 1024, &mut |_, _| {}) {
+        Ok(json) => {
+            let releases: Vec<Release> = serde_json::from_slice(&json).map_err(|e| t!("sürüm listesi okunamadı: {e}", "couldn't read the release list: {e}"))?;
+            match update::pick(&current, &releases, beta) {
+                Some(c) => {
+                    let m = fetch_manifest(&c)?;
+                    Some((c, m))
+                }
+                None => None,
+            }
+        }
+        // Ortak IP'li hatlarda API'nin saatlik siniri dolar (403); yayin akisina bakilir.
+        Err(api) => pick_from_feed(&current, beta).map_err(|_| api)?,
+    };
     cleanup_installed(&current);
-    let Some(candidate) = update::pick(&current, &releases, beta) else {
+    let Some((candidate, manifest)) = found else {
         return Ok(UpdateState::UpToDate);
     };
-    let manifest = fetch_manifest(&candidate)?;
     info!("Yeni sürüm bulundu: {} (şu an {current}).", candidate.version);
 
     let dir = shared::paths::update_dir();
@@ -336,6 +347,37 @@ pub fn check_and_download(current: &Version, beta: bool, progress: &mut dyn FnMu
     }
     info!("Sürüm {} indirildi ve doğrulandı.", candidate.version);
     Ok(ready(&candidate, &manifest))
+}
+
+/// API'ye ulasilamazsa: yayin akisindaki en yeni uygun surum ve imzasi dogrulanmis manifesti.
+/// Akista on surum bilgisi yok; etiketinde "-" olan on surum sayilir. Notlar bos kalir.
+fn pick_from_feed(current: &Version, beta: bool) -> Result<Option<(Candidate, Manifest)>, String> {
+    let include_pre = beta || current.is_prerelease();
+    let feed_url = format!("https://github.com/{}/releases.atom", update::REPO);
+    let feed = https::get(&feed_url, "application/atom+xml", 2 * 1024 * 1024, &mut |_, _| {})?;
+    let feed = String::from_utf8_lossy(&feed);
+    let mut versions: Vec<(Version, String)> = update::feed_tags(&feed)
+        .into_iter()
+        .filter_map(|tag| Some((Version::parse(tag)?, tag.to_owned())))
+        .filter(|(v, _)| *v > *current && (include_pre || !v.is_prerelease()))
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions.dedup_by(|a, b| a.1 == b.1);
+    // Windows paketi olmayan (or. yalnizca Mac) surumler atlanir; en fazla birkaci denenir.
+    for (version, tag) in versions.into_iter().take(4) {
+        let base = format!("https://github.com/{}/releases/download/{tag}", update::REPO);
+        let c = Candidate {
+            installer_url: format!("{base}/{}", update::INSTALLER_NAME),
+            manifest_url: format!("{base}/{}", update::MANIFEST_NAME),
+            signature_url: format!("{base}/{}", update::SIGNATURE_NAME),
+            notes: String::new(),
+            version,
+        };
+        if let Ok(m) = fetch_manifest(&c) {
+            return Ok(Some((c, m)));
+        }
+    }
+    Ok(None)
 }
 
 fn ready(c: &Candidate, m: &Manifest) -> UpdateState {
@@ -497,5 +539,17 @@ mod tests {
         };
         let json = serde_json::to_vec(&note).unwrap();
         assert_eq!(serde_json::from_slice::<Relaunch>(&json).unwrap(), note);
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    /// Ag gerektirir: `cargo test -p goodbyedpi3-service feed -- --ignored`.
+    #[test]
+    #[ignore]
+    fn feed_finds_signed_release() {
+        let (c, m) = super::pick_from_feed(&super::Version::parse("3.1.4").unwrap(), false).unwrap().expect("akista surum olmali");
+        assert!(c.version > super::Version::parse("3.1.4").unwrap());
+        assert_eq!(m.version, c.version.to_string());
     }
 }

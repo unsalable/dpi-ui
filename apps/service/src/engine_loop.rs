@@ -89,7 +89,11 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
             let cb: dns::resolver::HealthCallback = Arc::new(move |ok| {
                 let _ = tx.send(EngineMsg::DnsHealth { ok });
             });
-            Some(dns::Resolver::start(handle.clone(), client, d.options, cb))
+            let backup = dns::backup_client(&d.url);
+            let resolver = dns::Resolver::start(handle.clone(), client, backup, d.options, cb);
+            // Motor kapaliyken sistem DNS'inden gelmis (engelli) yanitlar onbellekte kalmasin.
+            dns::flush::flush_system_cache();
+            Some(resolver)
         }
         Err(e) => {
             warn!("Şifreli DNS kurulamadı ({e}); sistem DNS'i kullanılacak.");
