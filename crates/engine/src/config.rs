@@ -87,7 +87,8 @@ pub struct DpiConfig {
     /// HTTP isteginde "Host:" basligini "hoSt:" yaz (boy degismez; RFC 9110'a gore basliklar
     /// buyuk/kucuk harfe duyarsizdir, sunucu ayni sekilde okur).
     pub http_host_case: bool,
-    /// Discord ses IP Discovery ve STUN mesajlarindan once sahte UDP gonder.
+    /// Discord ses IP Discovery ve (yalnizca Discord ses portlarinda) STUN mesajlarindan once
+    /// sahte UDP gonder.
     pub voice_fake: bool,
     pub voice_fake_repeats: u8,
     /// 443 disinda TLS sayilacak portlar (or. Cloudflare 2053, 2083, 2087, 2096, 8443).

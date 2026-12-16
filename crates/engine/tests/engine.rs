@@ -398,12 +398,12 @@ fn voice(v6: bool) {
     let mut stun = udp(v6, 50301, 19302, &stun_binding(0), Addr::default());
     let (v, out) = run(&mut proc, &mut stun, true, 0);
     assert!(v == Verdict::Replace && out.len() == 7);
-    let mut stun2 = udp(v6, 50302, 3478, &stun_binding(8), Addr::default());
+    let mut stun2 = udp(v6, 50302, 50004, &stun_binding(8), Addr::default());
     assert_eq!(run(&mut proc, &mut stun2, true, 0).0, Verdict::Replace);
 
     let mut bad = stun_binding(0);
     bad[3] = 4;
-    let mut bl = udp(v6, 50303, 3478, &bad, Addr::default());
+    let mut bl = udp(v6, 50303, 50004, &bad, Addr::default());
     assert_eq!(run(&mut proc, &mut bl, true, 0).0, Verdict::Pass);
 
     let mut rtp = vec![0u8; 74];
@@ -432,6 +432,25 @@ fn voice(v6: bool) {
 
     let st = proc.stats();
     assert_eq!((st.voice_discoveries, st.stun_messages, st.voice_fakes_sent), (1, 2, 18));
+}
+
+/// Baska uygulamalarin STUN'u (Roblox sesli sohbeti, WebRTC) hic degismeden gecmeli.
+#[test]
+fn stun_of_other_apps_is_untouched() {
+    for m in presets::ALL {
+        let mut proc = proc_with(m.config());
+        for port in [3478u16, 5349, 19293, 19345, 49152, 49999, 50101, 61000] {
+            let mut p = udp(false, 50310, port, &stun_binding(8), Addr::default());
+            let original = p.clone();
+            let (v, out) = run(&mut proc, &mut p, true, 0);
+            assert!(v == Verdict::Pass && out.is_empty() && p == original, "{} port {port}", m.id);
+        }
+        assert_eq!(proc.stats().voice_fakes_sent, 0);
+        for port in [19294u16, 19344, 50000, 50100] {
+            let mut p = udp(false, 50311, port, &stun_binding(8), Addr::default());
+            assert_eq!(run(&mut proc, &mut p, true, 0).0, Verdict::Replace, "{} port {port}", m.id);
+        }
+    }
 }
 
 #[test]

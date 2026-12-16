@@ -119,6 +119,10 @@ pub const MD5_OPTION_LEN: usize = 20;
 
 const DISCORD_DISCOVERY_HEAD: u32 = 0x0001_0046;
 const STUN_MAGIC: u32 = 0x2112_A442;
+/// Discord ses sunucularinin UDP portlari. STUN'u baska uygulamalar da kullanir (Roblox
+/// sesli sohbeti, WebRTC gorusmeleri) ve araya giren sahte paketler onlarin baglantisini
+/// koparir: STUN'dan once sahte paket yalnizca bu portlara gider.
+const DISCORD_VOICE_PORTS: [(u16, u16); 2] = [(19294, 19344), (50000, 50100)];
 
 #[derive(Clone, Copy)]
 struct TtlRecord {
@@ -282,7 +286,10 @@ impl Processor {
             remote.push(
                 "(udp and udp.PayloadLength == 74 and udp.Payload32[0] == 0x00010046 and udp.Payload32[2] == 0)".to_owned(),
             );
-            remote.push("(udp and udp.PayloadLength >= 20 and udp.Payload32[1] == 0x2112A442 and udp.Payload[0] < 0x40)".to_owned());
+            let ports = DISCORD_VOICE_PORTS.map(|(a, b)| format!("(udp.DstPort >= {a} and udp.DstPort <= {b})")).join(" or ");
+            remote.push(format!(
+                "(udp and ({ports}) and udp.PayloadLength >= 20 and udp.Payload32[1] == 0x2112A442 and udp.Payload[0] < 0x40)"
+            ));
         }
 
         let mut clauses: Vec<String> = Vec::new();
@@ -411,7 +418,7 @@ impl Processor {
                         self.stats.voice_discoveries += 1;
                         return self.handle_voice(p, &ip, out);
                     }
-                    if is_stun_message(payload) {
+                    if is_discord_voice_port(ip.dst_port) && is_stun_message(payload) {
                         self.stats.stun_messages += 1;
                         return self.handle_voice(p, &ip, out);
                     }
@@ -929,6 +936,10 @@ fn is_dns_query(payload: &[u8]) -> bool {
 /// SSRC ve ardindan sifirlarla dolu adres alani.
 pub fn is_discord_discovery(payload: &[u8]) -> bool {
     payload.len() == 74 && be32(payload, 0) == DISCORD_DISCOVERY_HEAD && payload[8..72].iter().all(|&b| b == 0)
+}
+
+fn is_discord_voice_port(port: u16) -> bool {
+    DISCORD_VOICE_PORTS.iter().any(|&(a, b)| (a..=b).contains(&port))
 }
 
 /// STUN mesaji (RFC 5389): ilk iki bit 0, sihirli cerez, uzunluk tutarli.
