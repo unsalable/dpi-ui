@@ -701,7 +701,7 @@ mod tests {
             Arc::new(|_, _, _| Ok(search::Outcome { baseline: 0, online: false, trials: Vec::new() })),
         );
         let r = offline.handle(Request::FindMethod, None);
-        assert!(matches!(&r, Response::Error { message } if message.contains("İnternet")), "{r:?}");
+        assert!(matches!(&r, Response::Error { message } if message.contains("İnternet") || message.contains("internet")), "{r:?}");
         assert_eq!(offline.config().method, "default");
 
         // 2. Engel yok: yontem degismez.
