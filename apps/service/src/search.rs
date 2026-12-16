@@ -19,11 +19,13 @@ use shared::ipc::MethodTrial;
 use crate::dns::{self, doh::DohClient, message};
 use crate::engine_loop::{self, EngineMsg};
 
-/// Turkiye'de engelli bilinen siteler (Ekim 2026).
+/// Turkiye'de engelli bilinen siteler (Ekim 2026). clientsettingscdn: Roblox acilirken ayarlarini
+/// buradan indirir; www.roblox.com'u acan bir yontem bunu acmayabilir (farkli sunucular).
 pub const TARGETS: &[&str] = &[
     "https://discord.com/",
     "https://gateway.discord.gg/",
     "https://www.roblox.com/",
+    "https://clientsettingscdn.roblox.com/",
     "https://www.wattpad.com/",
 ];
 /// Engelsiz site: buna da ulasilamiyorsa internet yok demektir.
@@ -426,6 +428,7 @@ mod tests {
         assert!(scope.targets.matches("discord.com"));
         assert!(scope.targets.matches("gateway.discord.gg"));
         assert!(scope.targets.matches("www.roblox.com"));
+        assert!(scope.targets.matches("clientsettingscdn.roblox.com"));
         assert!(scope.targets.matches("www.wattpad.com"));
         assert!(scope.targets.matches("cloudflare-dns.com"));
         assert!(scope.targets.matches("dns.google"));

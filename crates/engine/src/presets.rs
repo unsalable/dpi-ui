@@ -304,9 +304,11 @@ pub const ISPS: &[Isp] = &[
         id: "kablonet",
         name: "Kablonet",
         name_en: "Kablonet",
-        description: "Türksat Kablonet. Önerilen: Ters sıra. Olmazsa Sahte TTL 4 / Varsayılan.",
-        description_en: "Türksat Kablonet. Recommended: Reverse order. Otherwise Fake TTL 4 / Default.",
-        methods: &["disorder", "ttl4", "default"],
+        description: "Türksat Kablonet. Önerilen: Varsayılan (otomatik TTL). Olmazsa Sahte TTL 4 / Ters sıra.",
+        description_en: "Türksat Kablonet. Recommended: Default (auto TTL). Otherwise Fake TTL 4 / Reverse order.",
+        // Canli olcum (16.12.2026): Ters sira, Roblox'un Amazon'daki sunucularini (acilista
+        // ayarlarin indigi clientsettingscdn) ve Wattpad'i acmiyor; TTL'li yontemler aciyor.
+        methods: &["default", "ttl4", "disorder"],
     },
     Isp {
         id: "telekommobil",

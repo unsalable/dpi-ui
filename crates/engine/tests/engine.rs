@@ -639,6 +639,7 @@ fn summaries() {
     assert_eq!(presets::DEFAULT.config().summary(true), "fake packet (auto TTL) · reverse-order split · QUIC block · Discord voice");
     assert_eq!(presets::DISORDER.config().short_summary(true), "reverse-order split +1 overlap");
     assert_eq!(presets::isp("turktelekom").recommended().id, "disorder");
+    assert_eq!(presets::isp("kablonet").recommended().id, "default");
     assert_eq!(presets::isp("bilinmeyen").id, "general");
     assert!(
         presets::isp("general").methods.iter().filter_map(|id| presets::method(id)).any(|m| !m.config().split_tls),
