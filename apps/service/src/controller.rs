@@ -18,7 +18,7 @@ use crate::updater::{self, UiSession, Updater};
 use crate::{conflicts, error, info, scm, search, store, warn};
 
 /// "En iyi yontemi bul" calistiricisi (testlerde sahte islev verilebilir).
-type Searcher = Arc<dyn Fn(&Path, &AppConfig, bool) -> Result<search::Outcome, String> + Send + Sync>;
+type Searcher = Arc<dyn Fn(&Path, &AppConfig, bool, &AtomicBool) -> Result<search::Outcome, String> + Send + Sync>;
 
 /// Cakisan bir arac calistigi surece listenin yenilenme araligi (arac kapaninca uyari kalksin).
 const CONFLICT_POLL: Duration = Duration::from_secs(2);
@@ -41,6 +41,44 @@ pub struct Controller {
     /// "En iyi yontemi bul" calisiyor mu.
     searching: AtomicBool,
     searcher: Searcher,
+    bench_cancel: TestSlot,
+    ping_cancel: TestSlot,
+    search_cancel: Arc<AtomicBool>,
+}
+
+/// Olcum basina ayri bayrak: iptal edilen eski is parcacigi sonraki testi etkilemez.
+#[derive(Default)]
+struct TestSlot(Mutex<Option<(u64, Weak<AtomicBool>)>>);
+
+impl TestSlot {
+    fn start(&self, owner: u64) -> Result<Arc<AtomicBool>, String> {
+        let mut slot = self.0.lock().unwrap();
+        if let Some(active) = slot.as_ref().and_then(|(_, flag)| flag.upgrade()) {
+            if !active.load(Ordering::SeqCst) {
+                return Err(t!("Hız testi zaten sürüyor.", "A speed test is already running."));
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *slot = Some((owner, Arc::downgrade(&cancel)));
+        Ok(cancel)
+    }
+
+    fn cancel(&self, client: Option<u64>) {
+        let slot = self.0.lock().unwrap();
+        if let Some((owner, flag)) = &*slot {
+            if client.is_none_or(|id| id == *owner) {
+                if let Some(flag) = flag.upgrade() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+}
+
+pub enum Measurement {
+    Bench(Arc<AtomicBool>),
+    Ping(Arc<AtomicBool>),
+    Search,
 }
 
 struct Inner {
@@ -62,7 +100,7 @@ pub fn now_ms() -> u64 {
 
 impl Controller {
     pub fn new(exe_dir: PathBuf, as_service: bool) -> (Arc<Self>, Receiver<EngineMsg>) {
-        Self::with_searcher(exe_dir, as_service, Arc::new(search::run))
+        Self::with_searcher(exe_dir, as_service, Arc::new(|dir, cfg, en, cancel| search::run(dir, cfg, en, cancel)))
     }
 
     fn with_searcher(exe_dir: PathBuf, as_service: bool, searcher: Searcher) -> (Arc<Self>, Receiver<EngineMsg>) {
@@ -93,6 +131,9 @@ impl Controller {
             retrying: AtomicBool::new(false),
             searching: AtomicBool::new(false),
             searcher,
+            bench_cancel: TestSlot::default(),
+            ping_cancel: TestSlot::default(),
+            search_cancel: Arc::new(AtomicBool::new(false)),
         });
         (ctrl, rx)
     }
@@ -225,19 +266,63 @@ impl Controller {
                 _ => Response::Ok,
             },
             Request::FindMethod => self.find_method(),
-            Request::BenchDns => Response::DnsBench {
-                results: crate::dns::bench::run_all()
-                    .into_iter()
-                    .map(|r| shared::ipc::BenchEntry {
-                        id: r.id,
-                        name: r.name,
-                        ok: r.ok,
-                        total: r.total,
-                        median_ms: r.median_ms,
-                        error: r.error,
-                    })
-                    .collect(),
-            },
+            Request::BenchDns | Request::SitePing => {
+                match self.prepare_measurement(req, client.map_or(0, |(id, _)| id)) {
+                    Ok(job) => self.measure(job),
+                    Err(message) => Response::Error { message },
+                }
+            }
+            Request::CancelBench => {
+                self.bench_cancel.cancel(Some(client.map_or(0, |(id, _)| id)));
+                Response::Ok
+            }
+            Request::CancelSitePing => {
+                self.ping_cancel.cancel(Some(client.map_or(0, |(id, _)| id)));
+                Response::Ok
+            }
+        }
+    }
+
+    /// IPC okuyucusu iptal istegini okumadan once olcumu kaydeder.
+    pub fn prepare_measurement(&self, req: Request, id: u64) -> Result<Measurement, String> {
+        match req {
+            Request::BenchDns => self.bench_cancel.start(id).map(Measurement::Bench),
+            Request::SitePing => self.ping_cancel.start(id).map(Measurement::Ping),
+            Request::FindMethod => {
+                self.arm_search();
+                Ok(Measurement::Search)
+            }
+            _ => unreachable!("olcum istegi bekleniyor"),
+        }
+    }
+
+    pub fn measure(&self, job: Measurement) -> Response {
+        match job {
+            Measurement::Search => self.find_method(),
+            Measurement::Bench(cancel) => {
+                let (results, cancelled) = crate::dns::bench::run_all_cancellable(&cancel);
+                Response::DnsBench {
+                    results: results
+                        .into_iter()
+                        .map(|r| shared::ipc::BenchEntry {
+                            id: r.id,
+                            name: r.name,
+                            ok: r.ok,
+                            total: r.total,
+                            median_ms: r.median_ms,
+                            error: r.error,
+                        })
+                        .collect(),
+                    cancelled,
+                }
+            }
+            Measurement::Ping(cancel) => {
+                let cfg = self.config();
+                let method_name = cfg.active_method().name;
+                let dns_name = cfg.active_dns().display_name();
+                let (results, cancelled) = crate::siteping::run(&cfg, &cancel);
+                Response::SitePing { results, method_name, dns_name, cancelled }
+            }
         }
     }
 
@@ -504,7 +589,7 @@ impl Controller {
             (inner.config.clone(), was_on)
         };
 
-        let out = match (self.searcher)(&self.exe_dir, &cfg, shared::i18n::english()) {
+        let out = match (self.searcher)(&self.exe_dir, &cfg, shared::i18n::english(), &self.search_cancel) {
             Ok(out) => out,
             Err(message) => {
                 let mut inner = self.inner.lock().unwrap();
@@ -514,6 +599,16 @@ impl Controller {
                 return Response::Error { message };
             }
         };
+
+        if self.search_cancel.load(Ordering::SeqCst) {
+            let mut inner = self.inner.lock().unwrap();
+            if was_on && inner.want_on && inner.engine.is_none() {
+                let _ = self.start_engine(&mut inner);
+            }
+            return Response::Error {
+                message: t!("Yöntem araması durduruldu.", "Method search stopped."),
+            };
+        }
 
         let summary: Vec<String> = out.trials.iter().map(|t| format!("{} {}/{}", t.id, t.opened, t.total)).collect();
         info!("Yöntem araması: yöntemsiz {}/{}, {}", out.baseline, search::TARGETS.len(), summary.join(", "));
@@ -528,12 +623,18 @@ impl Controller {
         }
 
         let blocked = out.blocked();
-        let best = if blocked { out.best().map(|t| t.id.clone()) } else { None };
+        // Yontemsiz halden daha az site acan yontem secilmez.
+        let best = if blocked {
+            out.best().filter(|t| t.opened >= out.baseline).map(|t| t.id.clone())
+        } else {
+            None
+        };
         {
             let mut inner = self.inner.lock().unwrap();
             if let Some(id) = &best {
-                inner.config.method = id.clone();
-                if let Err(e) = store::save_config(&inner.config) {
+                let mut selected = inner.config.clone();
+                selected.method = id.clone();
+                if let Err(e) = store::save_config(&selected) {
                     if was_on && inner.want_on && inner.engine.is_none() {
                         let _ = self.start_engine(&mut inner);
                     }
@@ -541,6 +642,7 @@ impl Controller {
                         message: t!("Ayarlar kaydedilemedi: {e}", "Couldn't save the settings: {e}"),
                     };
                 }
+                inner.config = selected;
                 inner.status.method_name = inner.config.active_method().name;
                 let config = inner.config.clone();
                 broadcast(&mut inner, Event::Config { config: Box::new(config) });
@@ -601,20 +703,38 @@ impl Controller {
         }
     }
 
+    pub fn arm_search(&self) {
+        if !self.searching.load(Ordering::SeqCst) {
+            self.search_cancel.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Istemci ayrilinca aboneligini hemen sil (yazici is parcacigi beklemesin).
+    /// Pencere kapandiysa suren olcumler de durdurulur; tepsi kopmasi testi kesmez.
     pub fn unsubscribe(&self, id: u64) {
+        self.bench_cancel.cancel(Some(id));
+        self.ping_cancel.cancel(Some(id));
         let mut inner = self.inner.lock().unwrap();
         inner.subscribers.retain(|(i, _)| *i != id);
         inner.ui_clients.retain(|(i, _, _)| *i != id);
+        let window_open = inner.ui_clients.iter().any(|(_, _, tray)| !*tray);
+        drop(inner);
+        if !window_open {
+            self.search_cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn shutdown(&self) {
+        self.bench_cancel.cancel(None);
+        self.ping_cancel.cancel(None);
         let mut inner = self.inner.lock().unwrap();
         inner.want_on = false;
         if let Some(engine) = inner.engine.take() {
             engine.stop();
         }
         inner.subscribers.clear();
+        drop(inner);
+        self.search_cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -698,33 +818,44 @@ mod tests {
         let (offline, _rx) = Controller::with_searcher(
             dir.clone(),
             false,
-            Arc::new(|_, _, _| Ok(search::Outcome { baseline: 0, online: false, trials: Vec::new() })),
+            Arc::new(|_, _, _, _| Ok(search::Outcome { baseline: 0, online: false, trials: Vec::new() })),
         );
         let r = offline.handle(Request::FindMethod, None);
         assert!(matches!(&r, Response::Error { message } if message.contains("İnternet") || message.contains("internet")), "{r:?}");
         assert_eq!(offline.config().method, "default");
 
-        // 2. Engel yok: yontem degismez.
+        // 2. Engel yoksa yontem degismez; aday denemeleri kayda yazilmaz.
         let (open, _rx) = Controller::with_searcher(
             dir.clone(),
             false,
-            Arc::new(|_, _, _| Ok(search::Outcome { baseline: search::TARGETS.len() as u32, online: true, trials: Vec::new() })),
+            Arc::new(|_, _, _, _| {
+                Ok(search::Outcome {
+                    baseline: 3,
+                    online: true,
+                    trials: vec![
+                        MethodTrial { id: "default".into(), name: "Varsayılan".into(), opened: 2, total: 3, ms: Some(50) },
+                        MethodTrial { id: "fixedttl".into(), name: "Sabit TTL".into(), opened: 3, total: 3, ms: Some(80) },
+                    ],
+                })
+            }),
         );
         let Response::MethodSearch { best, blocked, .. } = open.handle(Request::FindMethod, None) else { panic!("sonuc yok") };
-        assert!(!blocked && best.is_none());
+        assert!(!blocked);
+        assert!(best.is_none(), "engel yoksa yontem secilmemeli: {best:?}");
         assert_eq!(open.config().method, "default");
+        assert_eq!(store::load_config().method, "default");
 
         // 3. Engel var: en iyi yontem secilir, kaydedilir ve abonelere duyurulur.
         let (ctrl, _rx) = Controller::with_searcher(
             dir.clone(),
             false,
-            Arc::new(|_, _, _| {
+            Arc::new(|_, _, _, _| {
                 Ok(search::Outcome {
                     baseline: 0,
                     online: true,
                     trials: vec![
-                        MethodTrial { id: "default".into(), name: "Varsayılan".into(), opened: 0, total: 4 },
-                        MethodTrial { id: "fakesplit5".into(), name: "Bölünmüş sahte".into(), opened: 4, total: 4 },
+                        MethodTrial { id: "default".into(), name: "Varsayılan".into(), opened: 0, total: 3, ms: None },
+                        MethodTrial { id: "fakesplit5".into(), name: "Bölünmüş sahte".into(), opened: 3, total: 3, ms: Some(90) },
                     ],
                 })
             }),
@@ -744,6 +875,27 @@ mod tests {
         let busy = ctrl.handle(Request::FindMethod, None);
         ctrl.searching.store(false, Ordering::SeqCst);
         assert!(matches!(&busy, Response::Error { .. }), "{busy:?}");
+
+        // 5. Baz korumasi: yontemsizden daha az site acan yontem secilmez.
+        store::save_config(&AppConfig::default()).unwrap();
+        let (worse, _rx) = Controller::with_searcher(
+            dir.clone(),
+            false,
+            Arc::new(|_, _, _, _| {
+                Ok(search::Outcome {
+                    baseline: 2,
+                    online: true,
+                    trials: vec![
+                        MethodTrial { id: "default".into(), name: "Varsayılan".into(), opened: 0, total: 3, ms: None },
+                        MethodTrial { id: "fakesplit5".into(), name: "Bölünmüş sahte".into(), opened: 1, total: 3, ms: Some(70) },
+                    ],
+                })
+            }),
+        );
+        let Response::MethodSearch { best, blocked, .. } = worse.handle(Request::FindMethod, None) else { panic!("sonuc yok") };
+        assert!(blocked);
+        assert!(best.is_none(), "bazdan kotu yontem secilmemeli: {best:?}");
+        assert_eq!(worse.config().method, "default");
 
         unsafe {
             match prev {

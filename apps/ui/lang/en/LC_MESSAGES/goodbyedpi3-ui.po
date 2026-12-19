@@ -42,8 +42,8 @@ msgstr "Starts with Windows"
 msgid "Mac açılınca başlar"
 msgstr "Starts with your Mac"
 
-msgid "Engelli siteleri her yöntemle dener, açanı seçer."
-msgstr "Tries blocked sites with every method and picks the one that opens them."
+msgid "Discord, Roblox ve Wattpad gibi engelli siteleri her yöntemle dener; en çok siteyi açanı seçer."
+msgstr "Tries blocked sites like Discord, Roblox and Wattpad with every method; picks the one that opens the most."
 
 msgid "Deneniyor…"
 msgstr "Trying…"
@@ -107,6 +107,21 @@ msgstr "SERVER"
 
 msgid "HIZ TESTİ"
 msgstr "SPEED TEST"
+
+msgid "DETAYLI HIZ TESTİ"
+msgstr "DETAILED SPEED TEST"
+
+msgid "Seçili DNS ile YouTube, Google, Netflix, Prime Video, TikTok, Instagram, Steam, Kick, Spotify ve X'e erişim süresi ölçülür. Motor bağlıysa kapsamdaki sitelere o anki yöntem uygulanır."
+msgstr "Measures how long YouTube, Google, Netflix, Prime Video, TikTok, Instagram, Steam, Kick, Spotify and X take to reach with the selected DNS. If the engine is connected, the current method is applied to sites in scope."
+
+msgid "Siteleri ölç"
+msgstr "Measure sites"
+
+msgid "Durdur"
+msgstr "Stop"
+
+msgid "Her sağlayıcının başlangıç IP'lerine şifreli sorgu gider (DoH 443, DoT 853): discord.com, google.com, youtube.com, wikipedia.org, github.com."
+msgstr "Sends encrypted queries to each provider's bootstrap IPs (DoH 443, DoT 853): discord.com, google.com, youtube.com, wikipedia.org, github.com."
 
 msgid "Ölçülüyor…"
 msgstr "Measuring…"

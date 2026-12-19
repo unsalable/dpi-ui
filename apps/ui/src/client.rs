@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +53,8 @@ struct Inner {
     pending: Mutex<HashMap<u64, Callback>>,
     /// `stop` cagrildi: baglanti kapanir, yeniden denenmez.
     stopped: AtomicBool,
+    /// Hello yanitindaki hizmet protokolu; bagli degilse 0.
+    protocol: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -62,7 +64,13 @@ pub struct Client {
 
 impl Client {
     pub fn start(name: &'static str, on: impl Fn(Incoming) + Send + Sync + 'static) -> Self {
-        let inner = Arc::new(Inner { writer: Mutex::new(None), next: AtomicU64::new(1), pending: Mutex::new(HashMap::new()), stopped: AtomicBool::new(false) });
+        let inner = Arc::new(Inner {
+            writer: Mutex::new(None),
+            next: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            stopped: AtomicBool::new(false),
+            protocol: AtomicU32::new(0),
+        });
         let client = Client { inner };
         let c = client.clone();
         std::thread::Builder::new()
@@ -92,6 +100,11 @@ impl Client {
 
     pub fn send(&self, request: Request) {
         self.request(request, |_| {});
+    }
+
+    /// Hizmetin Hello ile bildirdigi protokol. Baglanti yoksa 0.
+    pub fn protocol(&self) -> u32 {
+        self.inner.protocol.load(Ordering::SeqCst)
     }
 
     /// Baglantiyi kapatir ve is parcacigini bitirir (Android: pencere kapanir, surec yasar).
@@ -130,7 +143,13 @@ impl Client {
                 *w = Some(writer);
             }
 
-            self.send(Request::Hello { client: name.into(), protocol: ipc::PROTOCOL_VERSION });
+            self.inner.protocol.store(0, Ordering::SeqCst);
+            let inner = Arc::clone(&self.inner);
+            self.request(Request::Hello { client: name.into(), protocol: ipc::PROTOCOL_VERSION }, move |r| {
+                if let Response::Hello { protocol, .. } = r {
+                    inner.protocol.store(protocol, Ordering::SeqCst);
+                }
+            });
             self.send(Request::Subscribe);
             let (tx, rx) = std::sync::mpsc::channel();
             self.request(Request::GetState, move |r| {
@@ -159,6 +178,7 @@ impl Client {
             }
 
             *self.inner.writer.lock().unwrap() = None;
+            self.inner.protocol.store(0, Ordering::SeqCst);
             let waiting: Vec<Callback> = self.inner.pending.lock().unwrap().drain().map(|(_, cb)| cb).collect();
             for cb in waiting {
                 cb(Response::Error { message: "Motor hizmetiyle bağlantı koptu.".into() });

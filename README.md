@@ -44,8 +44,11 @@ Kurulu uygulama sonraki sürümlere kendiliğinden geçer.
   Mac ve Android'de 6 hazır yöntem vardır; **En iyi yöntemi bul** engelli siteleri her yöntemle
   dener ve açanı seçer.
 - **Şifreli DNS (DoH/DoT):** ağ ayarlarına dokunmadan; ulaşılamazsa sistem DNS'ine döner.
-  Cloudflare, Google, Quad9, AdGuard, Yandex, OpenDNS ve Mullvad hazırdır, özel sunucu
-  eklenebilir, hız ölçümü hangisinin o hatta en hızlı olduğunu gösterir.
+  Cloudflare, Google, Quad9, AdGuard, Yandex, OpenDNS, Cloudflare Aile, CleanBrowsing,
+  Control D ve DNS.SB hazırdır, özel sunucu eklenebilir, hız ölçümü hangisinin o hatta en hızlı
+  olduğunu gösterir ve durdurulabilir. (Mullvad'ın herkese açık DNS'i Kasım 2026'da kapandığı için kaldırıldı.)
+- **Detaylı hız testi:** o anki yöntem ve DNS ile YouTube, Google, Netflix, Prime Video,
+  TikTok, Instagram, Steam, Kick, Spotify ve X'e erişim süresi ölçülür.
 - **Çakışma uyarısı:** aynı anda çalışan GoodbyeDPI ya da zapret'i fark edip bildirir.
 - **Otomatik güncelleme:** yeni sürümler bu depodaki [Releases](https://github.com/unsalable/dpi-ui/releases)
   sayfasından gelir; paket yalnızca imzası doğrulanırsa kurulur.
@@ -248,6 +251,9 @@ Android (8+, 64-bit) with the same interface.
 - **macOS and Android:** a local proxy that splits the first message to a blocked site; traffic
   reaches it through the system proxy setting (macOS) or Android's VPN interface.
 - Applied only to blocked sites, with encrypted DNS (DoH/DoT) and presets per provider.
+  Mullvad public DNS was removed after it shut down in November 2026. The DNS speed test
+  can be stopped, and Detailed speed test measures YouTube, Google, Netflix, Prime Video,
+  TikTok, Instagram, Steam, Kick, Spotify and X with the current DNS.
 - No traffic is sent to any server. Updates install only after an Ed25519 signature check.
 
 Download from [Releases](https://github.com/unsalable/dpi-ui/releases/latest). To switch the

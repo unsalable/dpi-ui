@@ -33,6 +33,10 @@ pub struct Controller {
     port: u16,
     /// "En iyi yontemi bul" istekleri (testlerde sahte).
     fetch: Arc<search::Fetch>,
+    bench_cancel: Arc<std::sync::atomic::AtomicBool>,
+    ping_cancel: Arc<std::sync::atomic::AtomicBool>,
+    search_cancel: Arc<std::sync::atomic::AtomicBool>,
+    searching: std::sync::atomic::AtomicBool,
 }
 
 struct Inner {
@@ -127,6 +131,10 @@ impl Controller {
             data_dir,
             port,
             fetch,
+            bench_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ping_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            search_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            searching: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -149,7 +157,28 @@ impl Controller {
         self.inner.lock().unwrap().proxy.as_ref().map(Proxy::local_addr)
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn arm_bench(&self) {
+        self.bench_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn arm_ping(&self) {
+        self.ping_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn arm_search(&self) {
+        if !self.searching.load(std::sync::atomic::Ordering::SeqCst) {
+            self.search_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     pub fn unsubscribe(&self, id: u64) {
+        use std::sync::atomic::Ordering;
+        self.bench_cancel.store(true, Ordering::SeqCst);
+        self.ping_cancel.store(true, Ordering::SeqCst);
+        self.search_cancel.store(true, Ordering::SeqCst);
         self.inner.lock().unwrap().subscribers.retain(|(i, _)| *i != id);
     }
 
@@ -185,7 +214,28 @@ impl Controller {
             // Mac motoru (PAC ile yalnizca listedeki siteler) ogrenme yapmaz.
             Request::ForgetLearned { .. } | Request::ClearLearned => Response::Ok,
             Request::GetLogs => Response::Logs { lines: crate::log::lines() },
-            Request::BenchDns => Response::DnsBench { results: crate::bench::run_all() },
+            Request::BenchDns => {
+                let (results, cancelled) = crate::bench::run_all_cancellable(&self.bench_cancel);
+                Response::DnsBench { results, cancelled }
+            }
+            Request::CancelBench => {
+                self.bench_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                Response::Ok
+            }
+            Request::SitePing => {
+                let cfg = self.config();
+                let (results, cancelled) = crate::siteping::run(&cfg, &self.ping_cancel, self.proxy_addr());
+                Response::SitePing {
+                    results,
+                    method_name: active_method(&cfg).label(shared::i18n::english()).into(),
+                    dns_name: cfg.active_dns().display_name(),
+                    cancelled,
+                }
+            }
+            Request::CancelSitePing => {
+                self.ping_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                Response::Ok
+            }
             Request::FindMethod => self.find_method(),
             Request::CheckUpdate { forced } => {
                 self.check_update(forced);
@@ -343,19 +393,40 @@ impl Controller {
 
     /// Yontemleri bu hatta dener; engel varsa en iyisini secip kaydeder.
     pub fn find_method(&self) -> Response {
+        use std::sync::atomic::Ordering;
+        if self.searching.swap(true, Ordering::SeqCst) {
+            return Response::Error {
+                message: t!("Yöntem araması zaten sürüyor.", "A method search is already running."),
+            };
+        }
+        let result = self.run_find_method();
+        self.searching.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn run_find_method(&self) -> Response {
+        use std::sync::atomic::Ordering;
         let cfg = self.config();
         let resolver = match resolver(&cfg) {
             Ok(r) => r,
             Err(message) => return Response::Error { message },
         };
         let out = search::run(resolver, self.fetch.clone(), shared::i18n::english());
+        if self.search_cancel.load(Ordering::SeqCst) {
+            return Response::Error { message: t!("Yöntem araması durduruldu.", "Method search stopped.") };
+        }
         let summary: Vec<String> = out.trials.iter().map(|t| format!("{} {}/{}", t.id, t.opened, t.total)).collect();
         info!("Yöntem araması: yöntemsiz {}/{}, {}", out.baseline, search::TARGETS.len(), summary.join(", "));
         if !out.online && out.baseline == 0 && out.best().is_none() {
             return Response::Error { message: t!("İnternete ulaşılamadı; bağlantını kontrol et.", "Couldn't reach the internet; check your connection.") };
         }
         let blocked = out.blocked();
-        let best = if blocked { out.best().map(|t| t.id.clone()) } else { None };
+        // Baz korumasi: yontemsiz halden daha az site acan yontem secilmez.
+        let best = if blocked {
+            out.best().filter(|t| t.opened >= out.baseline).map(|t| t.id.clone())
+        } else {
+            None
+        };
         if let Some(id) = &best {
             let mut c = cfg;
             c.proxy_method = id.clone();

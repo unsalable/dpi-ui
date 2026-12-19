@@ -16,7 +16,14 @@ use shared::config::AppConfig;
 use shared::i18n::Language;
 use shared::ipc::{Request, Response};
 
-const BLOCKED: &[&str] = &["discord.com", "gateway.discord.gg", "www.roblox.com", "www.wattpad.com"];
+const BLOCKED: &[&str] = &[
+    "discord.com",
+    "gateway.discord.gg",
+    "cdn.discordapp.com",
+    "www.roblox.com",
+    "clientsettingscdn.roblox.com",
+    "www.wattpad.com",
+];
 
 struct Localhost;
 
@@ -88,8 +95,8 @@ fn picks_the_record_split_against_a_reassembling_dpi() {
     assert_eq!(out.baseline, 0, "yontemsiz hepsi engelli");
     assert!(out.blocked());
     let opened = |id: &str| out.trials.iter().find(|t| t.id == id).unwrap().opened;
-    assert_eq!(opened("tlsrec"), 4);
-    assert_eq!(opened("tlsrecdisorder"), 4);
+    assert_eq!(opened("tlsrec"), 6);
+    assert_eq!(opened("tlsrecdisorder"), 6);
     for id in ["disorder", "disordersni", "splitsni", "split"] {
         assert_eq!(opened(id), 0, "{id}: TCP bolmesi birlestiren DPI'yi gecemez");
     }

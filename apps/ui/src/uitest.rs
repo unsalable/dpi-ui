@@ -269,14 +269,14 @@ mod tests {
         h.app.set_depth(2);
         h.app.set_sub(1);
         h.advance(600);
-        h.click(200.0, 519.0);
+        h.click(200.0, 530.0);
         h.advance(500);
         assert_eq!(picked.get(), -1, "daha goster satiri yontem secmemeli");
-        h.click(200.0, 518.0 + 44.0 * 2.0);
+        h.click(200.0, 530.0 + 44.0 * 2.0);
         assert_eq!(picked.get(), 6, "acilan listenin ucuncu satiri (MD5 + TTL 3) secilmeli");
         h.advance(500);
         // Secim asagidaki listeye gecince ustteki aciklama kapanir; ikinci satir yukari kayar.
-        h.click(200.0, 285.0);
+        h.click(200.0, 298.0);
         assert_eq!(picked.get(), 1, "ustteki ikinci satir (Sahte TTL 4) secilmeli");
     }
 
@@ -292,6 +292,74 @@ mod tests {
         h.advance(600);
         h.click(200.0, 125.0);
         assert_eq!(calls.get(), 1, "En iyi yontemi bul satiri geri cagrisini tetiklemeli");
+        h.state().set_ping_running(true);
+        h.click(200.0, 125.0);
+        assert_eq!(calls.get(), 1, "olcum surerken yontem aramasi baslamamali");
+    }
+
+    #[test]
+    fn detailed_test_follows_expanded_methods_and_stops_in_place() {
+        let mut h = Harness::new(1.0);
+        gallery::sample(&h, EngineState::Off);
+        crate::window::config_for_test(&h.app, |c| {
+            c.isp = "turktelekom".into();
+            c.method = "disorder".into();
+        });
+        let (starts, start) = counter();
+        let (stops, stop) = counter();
+        h.state().on_run_ping(start);
+        h.state().on_cancel_ping(stop);
+        h.app.set_depth(2);
+        h.app.set_sub(1);
+        h.advance(600);
+        h.click(200.0, 530.0); // Diger yontemleri ac.
+        h.advance(500);
+        h.scroll(200.0, 400.0, -3000.0);
+        // En altta son kart ve aciklamasi var.
+        h.state().set_find_running(true);
+        h.click(80.0, 530.0);
+        assert_eq!(starts.get(), 0);
+        h.state().set_find_running(false);
+        h.click(80.0, 530.0);
+        assert_eq!(starts.get(), 1);
+        h.state().set_ping_running(true);
+        h.click(80.0, 530.0);
+        assert_eq!((starts.get(), stops.get()), (1, 1));
+    }
+
+    #[test]
+    fn dns_and_site_tests_are_mutually_exclusive_and_stoppable() {
+        use slint::{Model, ModelRc, VecModel};
+        let mut h = Harness::new(1.0);
+        gallery::sample(&h, EngineState::Off);
+        // Iki dugme de ilk ekrana sigsin; gercek saglayici sayisindan bagimsiz.
+        let first = h.state().get_dns_providers().row_data(0).unwrap();
+        h.state().set_dns_providers(ModelRc::new(VecModel::from(vec![first])));
+        let (bench, start_bench) = counter();
+        let (ping, start_ping) = counter();
+        let (bench_stops, stop_bench) = counter();
+        let (ping_stops, stop_ping) = counter();
+        h.state().on_run_bench(start_bench);
+        h.state().on_run_ping(start_ping);
+        h.state().on_cancel_bench(stop_bench);
+        h.state().on_cancel_ping(stop_ping);
+        h.app.set_depth(2);
+        h.app.set_sub(2);
+        h.advance(600);
+        let (dns_y, sites_y) = (288.0, 436.0);
+        h.click(80.0, dns_y);
+        assert_eq!(bench.get(), 1);
+        h.state().set_bench_running(true);
+        h.click(80.0, sites_y);
+        h.click(80.0, dns_y);
+        assert_eq!((ping.get(), bench_stops.get()), (0, 1));
+        h.state().set_bench_running(false);
+        h.click(80.0, sites_y);
+        assert_eq!(ping.get(), 1);
+        h.state().set_ping_running(true);
+        h.click(80.0, dns_y);
+        h.click(80.0, sites_y);
+        assert_eq!((bench.get(), ping_stops.get()), (1, 1));
     }
 
     /// Secim degisince isaret yeni satirda soldan saga cizilir (bir anda belirmez), eskisi kaybolur.
@@ -303,24 +371,24 @@ mod tests {
         h.app.set_sub(2);
         h.advance(600);
         h.frame();
-        // DNS listesi: Cloudflare (satir merkezi y=190) secili; isaretin sag ucu (366, y-4).
+        // DNS listesi: Cloudflare (satir merkezi y=189) secili; isaretin sag ucu (366, y-4).
         let blue = |h: &mut Harness, y: f32| {
             let (r, g, b) = h.pixel(366.0, y - 4.0);
             b > 180 && r < 120 && g > 90
         };
-        assert!(blue(&mut h, 190.0) && !blue(&mut h, 247.0));
+        assert!(blue(&mut h, 189.0) && !blue(&mut h, 242.0));
         h.state().set_dns_index(1);
         let mut drawn_at = None;
         for step in 0..30 {
             h.advance(16);
             h.frame();
-            if drawn_at.is_none() && blue(&mut h, 247.0) {
+            if drawn_at.is_none() && blue(&mut h, 242.0) {
                 drawn_at = Some(step * 16 + 16);
             }
         }
         let at = drawn_at.expect("yeni satirda isaret cizilmeli");
         assert!(at >= 120, "isaret cizilerek gelmeli, {at} ms'de tamamlandi (aninda olmamali)");
-        assert!(!blue(&mut h, 190.0), "eski satirdaki isaret kaybolmali");
+        assert!(!blue(&mut h, 189.0), "eski satirdaki isaret kaybolmali");
     }
 
     /// Gercek akis: dokunus ayari servise gonderir, ekran servisin onayladigi ayarla yenilenir.
@@ -346,19 +414,19 @@ mod tests {
             let (r, g, b) = h.pixel(366.0, y - 4.0);
             b > 180 && r < 120 && g > 90
         };
-        assert!(blue(&mut h, 190.0) && !blue(&mut h, 247.0));
+        assert!(blue(&mut h, 189.0) && !blue(&mut h, 242.0));
         confirm(&h, "google", "disorder");
         let mut drawn_at = None;
         for step in 0..30 {
             h.advance(16);
             h.frame();
-            if drawn_at.is_none() && blue(&mut h, 247.0) {
+            if drawn_at.is_none() && blue(&mut h, 242.0) {
                 drawn_at = Some(step * 16 + 16);
             }
         }
         let at = drawn_at.expect("yeni satirda isaret cizilmeli");
         assert!(at >= 120, "servis onayindan sonra isaret cizilerek gelmeli, {at} ms'de tamamlandi");
-        assert!(!blue(&mut h, 190.0), "eski satirdaki isaret kaybolmali");
+        assert!(!blue(&mut h, 189.0), "eski satirdaki isaret kaybolmali");
 
         // Yontem: Ters sira (aciklamasi acik) -> Sahte TTL 4; Ters sira satiri bir anda degil
         // yavasca kisalir (ikinci satirin ust kenari kademe kademe yukari kayar).
@@ -367,7 +435,7 @@ mod tests {
         h.frame();
         let row_top = |h: &mut Harness| -> f32 {
             // Sahte TTL 4 satirinin basligi: y ekseninde ilk acik renkli nokta (x=40).
-            let mut y = 270.0;
+            let mut y = 275.0;
             while y < 360.0 {
                 let (r, _, _) = h.pixel(40.0, y);
                 if r > 150 {
@@ -721,6 +789,24 @@ mod gallery {
         h.shot("state-dns-bench");
         h.scroll(200.0, 400.0, -700.0);
         h.shot("state-dns-bottom");
+
+        h.state().set_bench_running(true);
+        h.scroll(200.0, 400.0, 3000.0);
+        h.advance(400);
+        h.scroll(200.0, 400.0, -560.0);
+        h.shot("state-dns-bench-running");
+        h.state().set_bench_running(false);
+        h.state().set_ping_running(true);
+        h.app.set_sub(1);
+        h.advance(600);
+        h.scroll(200.0, 400.0, -3000.0);
+        h.shot("state-method-ping-running");
+        h.app.set_sub(4);
+        h.advance(600);
+        h.scroll(200.0, 400.0, -400.0);
+        h.shot("state-general-ping-running");
+        h.state().set_ping_running(false);
+
         h.app.set_sub(3);
         h.advance(600);
         h.scroll(200.0, 400.0, -600.0);
@@ -813,7 +899,7 @@ mod gallery {
                 app.global::<AppState>().set_method_index(i);
             }
         });
-        h.click(200.0, 519.0);
+        h.click(200.0, 530.0);
         let (w, hh) = h.size();
         let mut opening = Vec::new();
         for i in 0..24 {
@@ -826,7 +912,7 @@ mod gallery {
         strip("list-method-opening", &opening, w, hh, (0, 360, w, 280));
         h.advance(200);
         h.shot("list-method-open");
-        h.click(200.0, 315.0);
+        h.click(200.0, 530.0 + 44.0 * 2.0);
         h.advance(110);
         h.shot("list-method-switching");
         h.advance(500);

@@ -12,6 +12,7 @@ pub mod http;
 #[macro_use]
 pub mod log;
 pub mod search;
+pub mod siteping;
 #[cfg(unix)]
 pub mod server;
 pub mod store;
