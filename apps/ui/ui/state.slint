@@ -74,6 +74,11 @@ export global AppState {
     in-out property <bool> dns-skip-vpn: true;
     in-out property <[BenchItem]> bench;
     in-out property <bool> bench-running;
+    /// Site sonuclari (`note`: "123 ms · DNS 12 ms").
+    in-out property <[BenchItem]> ping;
+    in-out property <bool> ping-running;
+    /// Detayli testin baglami: "Varsayilan · Cloudflare DoH ile olculdu".
+    in-out property <string> ping-context;
     /// "En iyi yontemi bul" suruyor.
     in-out property <bool> find-running;
 
@@ -120,6 +125,9 @@ export global AppState {
     callback add-custom-dns(string, string, string) -> string;
     callback remove-custom-dns(string);
     callback run-bench();
+    callback cancel-bench();
+    callback run-ping();
+    callback cancel-ping();
     callback find-method();
     callback use-bench(string);
     callback set-scope-mode(int);

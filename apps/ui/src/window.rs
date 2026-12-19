@@ -11,7 +11,7 @@ use shared::config::{AppConfig, CustomDns, CustomDnsKind, DnsMode, UpdateMode};
 use shared::i18n::{self, Language};
 use shared::t;
 use shared::update::{UpdateState, UpdateStatus};
-use shared::ipc::{EngineState, EngineStatus, Event, LearnedHost, Request, Response, StateSnapshot};
+use shared::ipc::{self, EngineState, EngineStatus, Event, LearnedHost, Request, Response, StateSnapshot};
 // Android'de pencere winit'in degil, Slint'in Android katmaninin.
 #[cfg(not(target_os = "android"))]
 use slint::winit_030::{WinitWindowAccessor, winit};
@@ -86,6 +86,14 @@ fn now_ms() -> u64 {
 
 fn s(v: impl Into<SharedString>) -> SharedString {
     v.into()
+}
+
+fn ping_error(code: &str) -> String {
+    match code {
+        "iptal" => t!("iptal", "cancelled"),
+        "zaman aşımı" => t!("zaman aşımı", "timeout"),
+        other => other.to_owned(),
+    }
 }
 
 /// Bolum basligi icin buyuk harf; Turkcede i -> İ, ı -> I.
@@ -712,6 +720,7 @@ impl Ctx {
         if self.closing.get() {
             return;
         }
+        self.cancel_measurements();
         // Mac: tek surec. Menu cubugunda kalinacaksa yalnizca pencere gizlenir.
         #[cfg(target_os = "macos")]
         {
@@ -742,6 +751,7 @@ impl Ctx {
         if self.closing.replace(true) {
             return;
         }
+        self.cancel_measurements();
         if let Some(app) = self.ui() {
             let _ = app.hide();
         }
@@ -764,8 +774,67 @@ impl Ctx {
         String::new()
     }
 
+    /// Protokol 1 hizmeti yeni istekleri cozemeyip pipe'i kapatir; istek gondermeden uyar.
+    fn refuse_old_service(&self) -> bool {
+        if !self.connected.get() {
+            return false;
+        }
+        let Some(client) = self.client() else { return false };
+        if client.protocol() >= ipc::PROTOCOL_VERSION {
+            return false;
+        }
+        self.toast(
+            &t!(
+                "Motor hizmeti eski; güncellenmesi gerekiyor.",
+                "The engine service is old and must be updated."
+            ),
+            true,
+        );
+        true
+    }
+
+    fn cancel_bench(&self) {
+        if self.refuse_old_service() {
+            return;
+        }
+        if let Some(client) = self.client() {
+            client.send(Request::CancelBench);
+        }
+    }
+
+    fn cancel_ping(&self) {
+        if self.refuse_old_service() {
+            return;
+        }
+        if let Some(client) = self.client() {
+            client.send(Request::CancelSitePing);
+        }
+    }
+
+    /// Eski hizmette pipe kopmamasi icin iptal istekleri yalnizca protokol >= 2'de gider.
+    fn cancel_measurements(&self) {
+        let v2 = self.client().is_some_and(|c| c.protocol() >= ipc::PROTOCOL_VERSION);
+        if v2 {
+            if let Some(client) = self.client() {
+                client.send(Request::CancelBench);
+                client.send(Request::CancelSitePing);
+            }
+        }
+        if let Some(app) = self.ui() {
+            let st = app.global::<AppState>();
+            st.set_bench_running(false);
+            st.set_ping_running(false);
+        }
+    }
+
     fn run_bench(&self) {
         let (Some(app), Some(client)) = (self.ui(), self.client()) else { return };
+        if self.refuse_old_service() {
+            return;
+        }
+        if app.global::<AppState>().get_bench_running() {
+            return;
+        }
         app.global::<AppState>().set_bench_running(true);
         client.request(Request::BenchDns, |r| {
             let _ = slint::invoke_from_event_loop(move || {
@@ -774,7 +843,10 @@ impl Ctx {
                     let st = app.global::<AppState>();
                     st.set_bench_running(false);
                     match r {
-                        Response::DnsBench { results } => {
+                        Response::DnsBench { results, cancelled } => {
+                            if cancelled && results.is_empty() {
+                                c.toast(&t!("Hız testi durduruldu.", "Speed test stopped."), false);
+                            }
                             let best = results.iter().filter_map(|r| (r.ok == r.total).then_some(r.median_ms).flatten()).min().unwrap_or(1).max(1);
                             let worst = results.iter().filter_map(|r| r.median_ms).max().unwrap_or(best).max(best);
                             let items: Vec<BenchItem> = results
@@ -794,6 +866,80 @@ impl Ctx {
                                 })
                                 .collect();
                             st.set_bench(model(items));
+                        }
+                        Response::Error { message } => c.toast(&message, true),
+                        _ => {}
+                    }
+                });
+            });
+        });
+    }
+
+    fn run_ping(&self) {
+        let (Some(app), Some(client)) = (self.ui(), self.client()) else { return };
+        if self.refuse_old_service() {
+            return;
+        }
+        if app.global::<AppState>().get_ping_running() {
+            return;
+        }
+        app.global::<AppState>().set_ping_running(true);
+        client.request(Request::SitePing, |r| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| {
+                    let Some(app) = c.ui() else { return };
+                    let st = app.global::<AppState>();
+                    st.set_ping_running(false);
+                    match r {
+                        Response::SitePing { results, method_name, dns_name, cancelled } => {
+                            st.set_ping_context(s(t!(
+                                "{} · {} ile ölçüldü{}",
+                                "{} · measured with {}{}",
+                                method_name,
+                                dns_name,
+                                if cancelled { t!(" (durduruldu)", " (stopped)") } else { String::new() }
+                            )));
+                            let best = results.iter().filter_map(|r| (r.ok).then_some(r.total_ms).flatten()).min().unwrap_or(1).max(1);
+                            let worst = results.iter().filter_map(|r| r.total_ms).max().unwrap_or(best).max(best);
+                            let mut sorted: Vec<_> = results.iter().collect();
+                            sorted.sort_by_key(|r| (r.total_ms.is_none(), r.total_ms.unwrap_or(u32::MAX)));
+                            let items: Vec<BenchItem> = sorted
+                                .iter()
+                                .map(|r| {
+                                    let ms = r.total_ms.unwrap_or(0);
+                                    let ratio = if worst == best {
+                                        1.0
+                                    } else {
+                                        1.0 - 0.8 * (ms.saturating_sub(best)) as f32 / (worst - best) as f32
+                                    };
+                                    let note = if r.ok {
+                                        match (r.total_ms, r.dns_ms, r.http_status) {
+                                            (Some(t), Some(d), Some(code)) if code == 403 || code == 429 => {
+                                                format!("{t} ms · DNS {d} · HTTP {code}")
+                                            }
+                                            (Some(t), Some(d), _) => format!("{t} ms · DNS {d} ms"),
+                                            _ => format!("{ms} ms"),
+                                        }
+                                    } else {
+                                        match r.error.as_deref() {
+                                            Some(e) => t!("hata ({})", "error ({})", ping_error(e)),
+                                            None => t!("hata", "error"),
+                                        }
+                                    };
+                                    BenchItem {
+                                        id: s(r.id.as_str()),
+                                        name: s(r.name.as_str()),
+                                        ms: ms as i32,
+                                        ok: r.ok,
+                                        ratio,
+                                        note: s(note),
+                                    }
+                                })
+                                .collect();
+                            st.set_ping(model(items));
+                            if cancelled {
+                                c.toast(&t!("Detaylı hız testi durduruldu.", "Detailed speed test stopped."), false);
+                            }
                         }
                         Response::Error { message } => c.toast(&message, true),
                         _ => {}
@@ -824,14 +970,27 @@ impl Ctx {
                                     "Bu hatta engel görünmüyor; yöntem değiştirilmedi.",
                                     "No blocking detected on this connection; the method wasn't changed."
                                 ),
-                                (true, Some(t)) => t!(
-                                    "{} seçildi: {}/{} engelli site açıldı.",
-                                    "{} selected: {}/{} blocked sites opened.",
-                                    t.name,
-                                    t.opened,
-                                    t.total
+                                (true, Some(t)) => match t.ms {
+                                    Some(ms) => t!(
+                                        "{} seçildi: {}/{} engelli site açıldı (medyan {} ms).",
+                                        "{} selected: {}/{} blocked sites opened (median {} ms).",
+                                        t.name,
+                                        t.opened,
+                                        t.total,
+                                        ms
+                                    ),
+                                    None => t!(
+                                        "{} seçildi: {}/{} engelli site açıldı.",
+                                        "{} selected: {}/{} blocked sites opened.",
+                                        t.name,
+                                        t.opened,
+                                        t.total
+                                    ),
+                                },
+                                (true, None) => t!(
+                                    "Hiçbir yöntem engelli siteleri yöntemsiz halden iyi açamadı; yöntem değiştirilmedi.",
+                                    "No method opened the blocked sites better than with no method; the method wasn't changed."
                                 ),
-                                (true, None) => t!("Hiçbir yöntem engelli siteleri açamadı.", "No method could open the blocked sites."),
                             };
                             c.toast(&text, false);
                         }
@@ -1392,6 +1551,9 @@ fn bind_callbacks(app: &AppWindow) {
         })
     });
     st.on_run_bench(|| with_ctx(|c| c.run_bench()));
+    st.on_cancel_bench(|| with_ctx(|c| c.cancel_bench()));
+    st.on_run_ping(|| with_ctx(|c| c.run_ping()));
+    st.on_cancel_ping(|| with_ctx(|c| c.cancel_ping()));
     st.on_find_method(|| with_ctx(|c| c.find_method()));
     st.on_use_bench(|id| {
         let id = id.to_string();
