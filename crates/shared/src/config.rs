@@ -254,7 +254,10 @@ impl ActiveDns {
     pub fn display_name(&self) -> String {
         match self {
             Self::Off => t!("Sistem DNS'i", "System DNS"),
-            Self::Encrypted { name, .. } => format!("{name} DoH"),
+            Self::Encrypted { name, url, .. } => {
+                let proto = if url.starts_with("tls://") { "DoT" } else { "DoH" };
+                format!("{name} {proto}")
+            }
             Self::Redirect { name, v4, v6 } => {
                 let port = v4.map(|(_, p)| p).or(v6.map(|(_, p)| p)).unwrap_or(53);
                 if port == 53 { name.clone() } else { format!("{name} ({port})") }
@@ -302,6 +305,13 @@ impl AppConfig {
         }
         if presets::ISPS.iter().all(|i| !i.id.eq_ignore_ascii_case(&self.isp)) {
             self.isp = "general".into();
+        }
+        // Listeden cikarilmis hazir saglayiciysa varsayilana dus; ozel DNS korunur.
+        if self.dns.mode != DnsMode::Off
+            && dns::preset(&self.dns.provider).is_none()
+            && !self.dns.custom.iter().any(|c| c.id.eq_ignore_ascii_case(&self.dns.provider))
+        {
+            self.dns.provider = if self.dns.mode == DnsMode::Redirect { "yandex".into() } else { "cloudflare".into() };
         }
         self
     }
@@ -497,5 +507,27 @@ mod tests {
         c.dns.provider = "mullvad".into();
         assert!(c.validate().is_err());
         assert_eq!(c.active_dns(), ActiveDns::Off);
+        assert_eq!(c.sanitized().dns.provider, "yandex");
+    }
+
+    #[test]
+    fn new_presets_resolve() {
+        for id in ["controld", "cleanbrowsing", "dnssb", "quad9", "opendns", "cloudflare-family"] {
+            let mut c = AppConfig::default();
+            c.dns.provider = id.into();
+            assert!(c.validate().is_ok(), "{id}");
+            assert!(matches!(c.active_dns(), ActiveDns::Encrypted { .. }), "{id}");
+        }
+        let mut c = AppConfig::default();
+        c.dns.provider = "quad9".into();
+        assert_eq!(c.active_dns().display_name(), "Quad9 DoT");
+        c.dns.provider = "opendns".into();
+        assert_eq!(c.active_dns().display_name(), "OpenDNS DoT");
+        c.dns.provider = "controld".into();
+        match c.active_dns() {
+            ActiveDns::Encrypted { url, .. } => assert_eq!(url, "https://freedns.controld.com/p0"),
+            other => panic!("{other:?}"),
+        }
+        assert!(dns::preset("mullvad").is_none(), "kapanan servis listede olmamali");
     }
 }

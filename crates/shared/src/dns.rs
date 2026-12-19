@@ -109,7 +109,8 @@ pub const PRESETS: &[DnsPreset] = &[
         name_en: "OpenDNS",
         description: "Cisco; 5353 portunda da yanıt verir",
         description_en: "Cisco; also answers on port 5353",
-        doh_url: "https://doh.opendns.com/dns-query",
+        // DoH'u yalnizca HTTP/2 ile calisiyor (bu istemci HTTP/1.1): DoT kullan.
+        doh_url: "tls://dns.opendns.com",
         bootstrap_v4: &["208.67.222.222", "208.67.220.220"],
         bootstrap_v6: &["2620:119:35::35", "2620:119:53::53"],
         udp_v4: Some(("208.67.222.222", 5353)),
@@ -128,16 +129,41 @@ pub const PRESETS: &[DnsPreset] = &[
         udp_v6: Some(("2606:4700:4700::1113", 53)),
     },
     DnsPreset {
-        id: "mullvad",
-        name: "Mullvad",
-        name_en: "Mullvad",
-        description: "Kayıt tutmaz, gizlilik odaklı",
-        description_en: "No logs, privacy-focused",
-        doh_url: "tls://dns.mullvad.net",
-        bootstrap_v4: &["194.242.2.2"],
-        bootstrap_v6: &["2a07:e340::2"],
-        udp_v4: None,
-        udp_v6: None,
+        id: "cleanbrowsing",
+        name: "CleanBrowsing",
+        name_en: "CleanBrowsing",
+        description: "Zararlı siteleri engeller",
+        description_en: "Blocks malicious sites",
+        doh_url: "https://doh.cleanbrowsing.org/doh/security-filter/",
+        bootstrap_v4: &["185.228.168.9", "185.228.169.9"],
+        bootstrap_v6: &["2a0d:2a00:1::2", "2a0d:2a00:2::2"],
+        udp_v4: Some(("185.228.168.9", 53)),
+        udp_v6: Some(("2a0d:2a00:1::2", 53)),
+    },
+    DnsPreset {
+        id: "controld",
+        name: "Control D",
+        name_en: "Control D",
+        description: "Filtresiz, kayıt tutmaz",
+        description_en: "Unfiltered, no logs",
+        doh_url: "https://freedns.controld.com/p0",
+        // Control D bootstrap IP'leri (.11) duz UDP adreslerinden (.0) ayridir.
+        bootstrap_v4: &["76.76.2.11", "76.76.10.11"],
+        bootstrap_v6: &["2606:1a40::11", "2606:1a40:1::11"],
+        udp_v4: Some(("76.76.2.0", 53)),
+        udp_v6: Some(("2606:1a40::0", 53)),
+    },
+    DnsPreset {
+        id: "dnssb",
+        name: "DNS.SB",
+        name_en: "DNS.SB",
+        description: "Filtresiz, gizlilik odaklı",
+        description_en: "Unfiltered, privacy-focused",
+        doh_url: "https://doh.dns.sb/dns-query",
+        bootstrap_v4: &["185.222.222.222", "45.11.45.11"],
+        bootstrap_v6: &["2a09::", "2a11::"],
+        udp_v4: Some(("185.222.222.222", 53)),
+        udp_v6: Some(("2a09::", 53)),
     },
 ];
 
@@ -151,4 +177,19 @@ pub fn url_host(url: &str) -> Option<&str> {
     let authority = rest.split('/').next()?;
     let host = authority.rsplit_once(':').map_or(authority, |(h, p)| if p.bytes().all(|b| b.is_ascii_digit()) { h } else { authority });
     (!host.is_empty()).then_some(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_host_reads_doh_and_dot() {
+        assert_eq!(url_host("https://dns.google/dns-query"), Some("dns.google"));
+        assert_eq!(url_host("tls://dns.quad9.net"), Some("dns.quad9.net"));
+        assert_eq!(url_host("tls://dns.opendns.com:853"), Some("dns.opendns.com"));
+        assert_eq!(url_host("https://freedns.controld.com/p0"), Some("freedns.controld.com"));
+        assert_eq!(preset("controld").unwrap().doh_host(), "freedns.controld.com");
+        assert!(preset("mullvad").is_none());
+    }
 }
