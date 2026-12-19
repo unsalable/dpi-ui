@@ -17,6 +17,7 @@ mod pipe;
 mod probe;
 mod scm;
 mod search;
+mod siteping;
 mod store;
 mod updater;
 

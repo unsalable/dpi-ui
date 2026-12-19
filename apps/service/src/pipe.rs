@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use shared::ipc::{self, ClientMessage, Request, ServerMessage};
+use shared::ipc::{self, ClientMessage, Request, Response, ServerMessage};
 use shared::pipeio::PipeHandle;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -183,6 +183,38 @@ fn serve(ctrl: Arc<Controller>, pipe: PipeHandle) {
             Ok(Some(msg)) => {
                 if let Request::Hello { client, .. } = &msg.request {
                     ctrl.register_client(id, session, client);
+                }
+                // Ayri is parcacigi: iptal ve pencere kapanisi ayni baglantida siraya takilmaz.
+                if matches!(msg.request, Request::BenchDns | Request::SitePing | Request::FindMethod) {
+                    let job = match ctrl.prepare_measurement(msg.request, id) {
+                        Ok(job) => job,
+                        Err(message) => {
+                            let response = Response::Error { message };
+                            if tx.send(ServerMessage::Reply { id: msg.id, response }).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let (ctrl2, tx2, rid) = (ctrl.clone(), tx.clone(), msg.id);
+                    let spawned = std::thread::Builder::new()
+                        .name("olcum".into())
+                        .stack_size(512 * 1024)
+                        .spawn(move || {
+                            let response = ctrl2.measure(job);
+                            let _ = tx2.send(ServerMessage::Reply { id: rid, response });
+                        });
+                    if spawned.is_ok() {
+                        continue;
+                    }
+                    // Okuyucuyu kilitlememek icin is parcacigi acilamazsa olcumu burada calistirma.
+                    let response = Response::Error {
+                        message: "Ölçüm başlatılamadı.".into(),
+                    };
+                    if tx.send(ServerMessage::Reply { id: msg.id, response }).is_err() {
+                        break;
+                    }
+                    continue;
                 }
                 let response = ctrl.handle(msg.request, Some((id, &tx)));
                 if tx.send(ServerMessage::Reply { id: msg.id, response }).is_err() {

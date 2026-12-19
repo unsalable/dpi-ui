@@ -13,7 +13,8 @@ use crate::config::AppConfig;
 use crate::update::UpdateStatus;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\GoodbyeDPI3";
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2: CancelBench, SitePing, CancelSitePing. Protokol 1 hizmeti bunlarda pipe'i kapatir.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Windows hizmetinin baslatma argumani: arayuz hizmeti yalnizca bir ayari kaydetmek icin
 /// baslatti; "acilista otomatik baglan" bu kez uygulanmaz.
 pub const NO_AUTO_CONNECT_ARG: &str = "--no-auto-connect";
@@ -36,6 +37,11 @@ pub enum Request {
     GetLogs,
     /// Hazir sifreli DNS saglayicilarinin bu hattaki hizini olc (1-3 sn surer).
     BenchDns,
+    /// Suren hiz testini durdur (sonuc kismi gelir).
+    CancelBench,
+    /// "Detayli hiz testi": secili DNS ile populer sitelere erisim suresini olc.
+    SitePing,
+    CancelSitePing,
     /// Guncellemeyi denetle. `forced` degilse yakin zamanda denetlendiyse aga cikilmaz.
     /// Sonuc `Event::Update` olarak gelir.
     CheckUpdate { forced: bool },
@@ -113,6 +119,24 @@ pub struct MethodTrial {
     /// Acilan engelli site sayisi.
     pub opened: u32,
     pub total: u32,
+    /// Bilgi amacli medyan sure (ms); secimi etkilemez.
+    #[serde(default)]
+    pub ms: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SitePingEntry {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub ok: bool,
+    pub dns_ms: Option<u32>,
+    /// DNS dahil toplam erisim suresi (TCP+TLS+ilk yanit).
+    pub total_ms: Option<u32>,
+    /// Bilgi amacli HTTP durumu (403 vb. de "ulasildi" sayilir).
+    pub http_status: Option<u16>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +168,19 @@ pub enum Response {
     State { state: Box<StateSnapshot> },
     Stats { stats: StatsSnapshot },
     Logs { lines: Vec<String> },
-    DnsBench { results: Vec<BenchEntry> },
+    DnsBench {
+        results: Vec<BenchEntry>,
+        /// Kullanici durdurdu: sonuclar kismi.
+        #[serde(default)]
+        cancelled: bool,
+    },
+    SitePing {
+        results: Vec<SitePingEntry>,
+        method_name: String,
+        dns_name: String,
+        #[serde(default)]
+        cancelled: bool,
+    },
     /// `blocked`: yontemsiz denemede siteler acilmadi (hatta engel var). `best`: secilen yontem;
     /// engel yoksa ya da hicbir yontem yetmediyse bos.
     MethodSearch { best: Option<String>, blocked: bool, results: Vec<MethodTrial> },

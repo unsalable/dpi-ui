@@ -104,8 +104,22 @@ impl DohClient {
 
     /// Ham DNS sorgusunu gonderir, ham yaniti dondurur.
     pub fn resolve(&self, query: &[u8]) -> Result<Vec<u8>, String> {
+        static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        self.resolve_cancellable(query, &NEVER)
+    }
+
+    /// Iptal denemeler arasinda kontrol edilir; surmekte olan baglanti en fazla `CONNECT_TIMEOUT` surer.
+    pub fn resolve_cancellable(
+        &self,
+        query: &[u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        use std::sync::atomic::Ordering;
         let mut last = String::from("bağlantı kurulamadı");
         for attempt in 0..3 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("iptal edildi".into());
+            }
             // Ilk deneme havuzdan; havuzdaki baglanti sunucuca kapatilmis olabilir.
             let pooled = if attempt == 0 { self.take_pooled() } else { None };
             let reused = pooled.is_some();
@@ -114,7 +128,7 @@ impl DohClient {
                     let _ = c.sock.set_read_timeout(Some(POOLED_READ_TIMEOUT));
                     c
                 }
-                None => match self.connect() {
+                None => match self.connect(cancel) {
                     Ok(c) => c,
                     Err(e) => {
                         last = e;
@@ -153,10 +167,13 @@ impl DohClient {
         self.pool.lock().unwrap().clear();
     }
 
-    fn connect(&self) -> Result<Conn, String> {
+    fn connect(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<Conn, String> {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         let mut last = String::new();
         for i in 0..self.addrs.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("iptal edildi".into());
+            }
             let ip = self.addrs[(start + i) % self.addrs.len()];
             let addr = SocketAddr::new(ip, self.port);
             match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {

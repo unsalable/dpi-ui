@@ -4,3 +4,4 @@
 pub mod cache;
 pub mod doh;
 pub mod message;
+pub mod ping;

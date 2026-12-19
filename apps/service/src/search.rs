@@ -1,38 +1,26 @@
-//! "En iyi yontemi bul" (Windows): engelli bilinen siteleri once yontemsiz,
-//! engel gorunurse secili saglayicinin onerilerinden baslayarak hazir yontemlerle
-//! dener. Her denemede gecici bir WinDivert oturumu acilir ve hedefler paralel
-//! yoklanir; tum hedefleri acan ilk yontemde durulur.
+//! "En iyi yontemi bul" (Windows): once yontemsiz, ardindan saglayicinin
+//! onerilerinden baslayarak hazir yontemlerle dener. Her yontem icin gecici
+//! bir WinDivert oturumu acilir; tum siteleri acan ilk yontemde durulur.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
+use dnsclient::{doh::DohClient, ping};
 use engine::{DnsMode, DpiConfig, HostSet, Processor, Redirect, Scope, ScopeMode, presets};
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use shared::config::{ActiveDns, AppConfig};
 use shared::ipc::MethodTrial;
 
-use crate::dns::{self, doh::DohClient, message};
+use crate::dns;
 use crate::engine_loop::{self, EngineMsg};
 
-/// Turkiye'de engelli bilinen siteler (Ekim 2026). clientsettingscdn: Roblox acilirken ayarlarini
-/// buradan indirir; www.roblox.com'u acan bir yontem bunu acmayabilir (farkli sunucular).
-pub const TARGETS: &[&str] = &[
-    "https://discord.com/",
-    "https://gateway.discord.gg/",
-    "https://www.roblox.com/",
-    "https://clientsettingscdn.roblox.com/",
-    "https://www.wattpad.com/",
-];
-/// Engelsiz site: buna da ulasilamiyorsa internet yok demektir.
-pub const CONTROL: &str = "https://example.com/";
+/// Yalnizca ana sayfalar puanlanir; CDN veya ag gecidi hata sayfalari sayilmaz.
+pub const TARGETS: &[&str] = &["discord.com", "www.roblox.com", "www.wattpad.com"];
+const CONTROL: &str = "example.com";
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-const DEADLINE: Duration = Duration::from_secs(6);
 const ENGINE_SETTLE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +38,7 @@ impl Outcome {
     }
 
     /// Engelli siteleri en cok acan ilk yontem (hicbiri acmadiysa yok).
+    /// Esitlikte aday sirasi kazanir; `ms` yalnizca bilgi amaclidir (olcum gurultusu sirayi bozmasin).
     pub fn best(&self) -> Option<&MethodTrial> {
         let max = self.trials.iter().map(|t| t.opened).max().filter(|&m| m > 0)?;
         self.trials.iter().find(|t| t.opened == max)
@@ -75,24 +64,40 @@ pub fn candidates(isp_id: &str) -> Vec<&'static presets::Method> {
     list
 }
 
-/// Arama mantigi (testler WinDivert ve ag olmadan kendi deneme islevini verir).
-/// `try_method(None)` -> yontemsiz (acilan hedef sayisi, kontrol sitesi acildi mi).
-/// `try_method(Some(m))` -> `m` yontemiyle acilan hedef sayisi.
-pub fn run_with<F>(isp_id: &str, en: bool, mut try_method: F) -> Result<Outcome, String>
+/// `try_method`: `None` yontemsiz, `Some(m)` aday icin `(acilan, kontrol_ok, medyan_ms)`.
+#[cfg(test)]
+fn run_with<F>(isp_id: &str, en: bool, try_method: F) -> Result<Outcome, String>
 where
-    F: FnMut(Option<&'static presets::Method>) -> Result<(u32, bool), String>,
+    F: FnMut(Option<&'static presets::Method>) -> Result<(u32, bool, Option<u32>), String>,
+{
+    run_with_cancel(isp_id, en, &AtomicBool::new(false), try_method)
+}
+
+pub fn run_with_cancel<F>(isp_id: &str, en: bool, cancel: &AtomicBool, mut try_method: F) -> Result<Outcome, String>
+where
+    F: FnMut(Option<&'static presets::Method>) -> Result<(u32, bool, Option<u32>), String>,
 {
     let total = TARGETS.len() as u32;
-    let (baseline, online) = try_method(None)?;
-    // Internet yoksa ya da engelli sitelerin tamami yontemsiz aciliyorsa deneme yapma.
-    if (!online && baseline == 0) || baseline >= total {
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(shared::t!("Yöntem araması durduruldu.", "Method search stopped."))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+    let (baseline, online, _) = try_method(None)?;
+    check_cancel()?;
+    // Yontemsiz sonuc karsilastirma icindir; 3/3 olsa da adaylari dene.
+    if !online && baseline == 0 {
         return Ok(Outcome { baseline, online, trials: Vec::new() });
     }
 
     let mut trials = Vec::new();
     for m in candidates(isp_id) {
-        let (opened, _) = try_method(Some(m))?;
-        trials.push(MethodTrial { id: m.id.into(), name: m.label(en).into(), opened, total });
+        let (opened, _, ms) = try_method(Some(m))?;
+        check_cancel()?;
+        trials.push(MethodTrial { id: m.id.into(), name: m.label(en).into(), opened, total, ms });
         if opened >= total {
             break;
         }
@@ -101,9 +106,9 @@ where
 }
 
 /// Canli arama: her aday icin gecici WinDivert oturumu acar, hedefleri paralel dener.
-pub fn run(exe_dir: &Path, cfg: &AppConfig, en: bool) -> Result<Outcome, String> {
+pub fn run(exe_dir: &Path, cfg: &AppConfig, en: bool, cancel: &AtomicBool) -> Result<Outcome, String> {
     let active_dns = cfg.active_dns();
-    let resolver = Arc::new(ProbeDns::new(&active_dns));
+    let resolver = ProbeDns::new(&active_dns);
     let dns_mode = match &active_dns {
         ActiveDns::Redirect { v4, v6, .. } => {
             DnsMode::Redirect(Redirect { v4: v4.map(|(a, p)| (a.octets(), p)), v6: v6.map(|(a, p)| (a.octets(), p)) })
@@ -111,7 +116,7 @@ pub fn run(exe_dir: &Path, cfg: &AppConfig, en: bool) -> Result<Outcome, String>
         ActiveDns::Encrypted { .. } | ActiveDns::Off => DnsMode::Off,
     };
 
-    run_with(&cfg.isp, en, |method| match method {
+    run_with_cancel(&cfg.isp, en, cancel, |method| match method {
         None => {
             let guard = if matches!(dns_mode, DnsMode::Redirect(_)) {
                 let proc = Processor::new(no_bypass_config(), dns_mode, Scope::default());
@@ -123,7 +128,7 @@ pub fn run(exe_dir: &Path, cfg: &AppConfig, en: bool) -> Result<Outcome, String>
             } else {
                 None
             };
-            let result = probe_batch(&resolver, true);
+            let result = probe_batch(&resolver, true, cancel);
             if let Some(eng) = guard {
                 eng.stop();
             }
@@ -137,9 +142,9 @@ pub fn run(exe_dir: &Path, cfg: &AppConfig, en: bool) -> Result<Outcome, String>
                 dns::flush::flush_system_cache();
             }
             std::thread::sleep(ENGINE_SETTLE);
-            let (opened, _) = probe_batch(&resolver, false);
+            let (opened, _, ms) = probe_batch(&resolver, false, cancel);
             eng.stop();
-            Ok((opened, false))
+            Ok((opened, false, ms))
         }
     })
 }
@@ -156,12 +161,7 @@ fn no_bypass_config() -> DpiConfig {
 }
 
 fn probe_scope(dns: &ActiveDns) -> Scope {
-    let mut targets = HostSet::default();
-    for url in TARGETS {
-        if let Some(h) = host_of(url) {
-            targets.insert(h);
-        }
-    }
+    let mut targets = HostSet::new(TARGETS.iter().copied());
     // Sifreli DNS sunucusu da engelliyse aday yontem ona da uygulanmali.
     if let ActiveDns::Encrypted { url, .. } = dns {
         if let Some(h) = shared::dns::url_host(url) {
@@ -174,47 +174,40 @@ fn probe_scope(dns: &ActiveDns) -> Scope {
     Scope { mode: ScopeMode::Smart, targets, learned: HostSet::default(), excluded: HostSet::default(), learning: false }
 }
 
-fn host_of(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let authority = rest.split('/').next()?;
-    let host = authority.split(':').next()?;
-    (!host.is_empty()).then_some(host)
+fn accessible(status: Option<u16>) -> bool {
+    matches!(status, Some(200..=299 | 301 | 302 | 303 | 307 | 308))
 }
 
-/// Hedefleri (ve istenirse kontrol sitesini) paralel yoklar.
-fn probe_batch(resolver: &Arc<ProbeDns>, include_control: bool) -> (u32, bool) {
-    let urls: Vec<&'static str> = TARGETS.iter().copied().chain(include_control.then_some(CONTROL)).collect();
-    let handles: Vec<_> = urls
-        .into_iter()
-        .map(|u| {
-            let resolver = resolver.clone();
-            std::thread::Builder::new()
-                .name("yontem-dene".into())
-                .stack_size(256 * 1024)
-                .spawn(move || (u, probe_url(&resolver, u, u == CONTROL)))
-        })
-        .collect();
-    let mut opened = 0;
-    let mut online = false;
-    for h in handles.into_iter().flatten() {
-        if let Ok((u, ok)) = h.join() {
-            if u == CONTROL {
-                online = ok;
-            } else if ok {
-                opened += 1;
+/// Onceki adaydan kalan trafik sizmamasi icin tum is parcaciklari beklenir.
+fn probe_batch(resolver: &ProbeDns, include_control: bool, cancel: &AtomicBool) -> (u32, bool, Option<u32>) {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = TARGETS.iter().copied().chain(include_control.then_some(CONTROL))
+            .map(|host| {
+                std::thread::Builder::new()
+                    .name("yontem-dene".into())
+                    .stack_size(256 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let resolve = |h: &str| (resolver.resolve(h, host == CONTROL, cancel), None);
+                        let result = ping::probe_once(host, "/", &resolve, cancel);
+                        (host, result)
+                    })
+            })
+            .collect();
+        let mut online = false;
+        let mut times = Vec::new();
+        for handle in handles.into_iter().flatten() {
+            if let Ok((host, result)) = handle.join() {
+                if host == CONTROL {
+                    online = result.ok;
+                } else if accessible(result.http_status) {
+                    times.extend(result.total_ms);
+                }
             }
         }
-    }
-    (opened, online)
-}
-
-fn probe_url(resolver: &ProbeDns, url: &str, allow_system_fallback: bool) -> bool {
-    let Some(host) = host_of(url) else { return false };
-    let addrs = resolver.resolve(host, allow_system_fallback);
-    if addrs.is_empty() {
-        return false;
-    }
-    probe_https(host, &addrs)
+        times.sort_unstable();
+        let median = times.get(times.len() / 2).copied();
+        (times.len() as u32, online, median)
+    })
 }
 
 struct ProbeDns {
@@ -238,13 +231,13 @@ impl ProbeDns {
         Self { doh, encrypted, cache: Mutex::new(HashMap::new()) }
     }
 
-    fn resolve(&self, host: &str, allow_system_fallback: bool) -> Vec<IpAddr> {
+    fn resolve(&self, host: &str, allow_system_fallback: bool, cancel: &AtomicBool) -> Vec<IpAddr> {
         if let Some(ips) = self.cache.lock().unwrap().get(host).cloned() {
             return ips;
         }
         if self.encrypted {
             for client in &self.doh {
-                let ips = resolve_doh(client, host);
+                let ips = ping::resolve_doh(client, host, cancel);
                 if !ips.is_empty() {
                     self.cache.lock().unwrap().insert(host.to_owned(), ips.clone());
                     return ips;
@@ -252,7 +245,7 @@ impl ProbeDns {
                 // Baglanti engellendiyse bir sonraki aday yontemle temiz baslasin.
                 client.reset();
             }
-            if !allow_system_fallback {
+            if !allow_system_fallback || cancel.load(Ordering::Relaxed) {
                 return Vec::new();
             }
         }
@@ -265,77 +258,6 @@ impl ProbeDns {
         }
         ips
     }
-}
-
-fn resolve_doh(client: &DohClient, host: &str) -> Vec<IpAddr> {
-    let mut out = Vec::new();
-    // Once A (IPv4), bos donerse AAAA (IPv6).
-    for qtype in [1u16, 28u16] {
-        let q = message::build_query(host, qtype);
-        if let Ok(resp) = client.resolve(&q) {
-            if message::rcode(&resp) == Some(0) {
-                out.extend(message::answer_addrs(&resp));
-                if !out.is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn tls_config() -> Arc<ClientConfig> {
-    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CFG.get_or_init(|| {
-        let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        let mut cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("TLS surumleri")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(cfg)
-    })
-    .clone()
-}
-
-/// TLS el sikismasi ve ilk HTTP durum satirini dogrular; gercek sunucu yanit verdiyse true.
-fn probe_https(host: &str, addrs: &[IpAddr]) -> bool {
-    let deadline = Instant::now() + DEADLINE;
-    let Ok(name) = ServerName::try_from(host.to_owned()) else { return false };
-    for &ip in addrs.iter().take(2) {
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
-        if left.is_zero() {
-            return false;
-        }
-        let Ok(tcp) = TcpStream::connect_timeout(&SocketAddr::new(ip, 443), CONNECT_TIMEOUT.min(left)) else {
-            continue;
-        };
-        let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
-        let _ = tcp.set_read_timeout(Some(left));
-        let _ = tcp.set_write_timeout(Some(left));
-        let Ok(conn) = ClientConnection::new(tls_config(), name.clone()) else { return false };
-        let mut tls = StreamOwned::new(conn, tcp);
-        let req = format!(
-            "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: DPI-UI/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-            shared::VERSION
-        );
-        if tls.write_all(req.as_bytes()).is_err() {
-            continue;
-        }
-        let mut head = [0u8; 16];
-        let mut filled = 0;
-        while filled < 5 {
-            match tls.read(&mut head[filled..]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => filled += n,
-            }
-        }
-        if head[..filled].starts_with(b"HTTP/") {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -358,11 +280,11 @@ mod tests {
         let mut tried = Vec::new();
         let out = run_with("general", false, |m| {
             match m {
-                None => Ok((0, true)),
+                None => Ok((0, true, None)),
                 Some(method) => {
                     tried.push(method.id);
                     let opened = if method.id == "fakesplit5" { TARGETS.len() as u32 } else { 0 };
-                    Ok((opened, false))
+                    Ok((opened, false, Some(100)))
                 }
             }
         })
@@ -373,41 +295,61 @@ mod tests {
     }
 
     #[test]
-    fn skips_trials_when_unblocked_or_offline() {
-        let mut count = 0;
-        let open = run_with("general", false, |m| {
-            if m.is_some() {
-                count += 1;
-            }
-            Ok((TARGETS.len() as u32, true))
+    fn open_baseline_still_requires_a_real_winning_trial() {
+        let out = run_with("general", false, |m| match m {
+            None => Ok((3, true, None)),
+            Some(method) if method.id == "default" => Ok((2, false, Some(50))),
+            Some(_) => Ok((3, false, Some(100))),
         })
         .unwrap();
-        assert!(!open.blocked());
-        assert_eq!(count, 0);
+        assert!(!out.blocked());
+        assert_eq!(out.trials.len(), 2);
+        assert_eq!(out.best().unwrap().id, "fixedttl");
+    }
 
-        let offline = run_with("general", false, |m| {
-            if m.is_some() {
-                count += 1;
-            }
-            Ok((0, false))
+    #[test]
+    fn skips_trials_when_offline() {
+        let out = run_with("general", false, |m| {
+            assert!(m.is_none());
+            Ok((0, false, None))
         })
         .unwrap();
-        assert!(!offline.online);
-        assert_eq!(count, 0);
+        assert!(!out.online);
+        assert!(out.trials.is_empty());
+    }
+
+    #[test]
+    fn one_point_per_site_and_no_http_error_pages() {
+        assert_eq!(TARGETS, &["discord.com", "www.roblox.com", "www.wattpad.com"]);
+        assert!(accessible(Some(200)));
+        assert!(accessible(Some(302)));
+        for code in [None, Some(101), Some(403), Some(404), Some(429), Some(451), Some(503)] {
+            assert!(!accessible(code));
+        }
+    }
+
+    #[test]
+    fn cancellation_during_winning_trial_discards_result() {
+        let cancel = AtomicBool::new(false);
+        let result = run_with_cancel("general", false, &cancel, |m| {
+            if m.is_some() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            Ok((3, true, None))
+        });
+        assert!(result.is_err());
     }
 
     #[test]
     fn picks_highest_partial_score_in_candidate_order() {
         let out = run_with("vodafone", true, |m| match m {
-            None => Ok((1, true)),
+            None => Ok((1, true, None)),
             Some(method) => {
                 let opened = match method.id {
-                    "fakesplit5" => 2,
-                    "disorder" => 3,
-                    "default" => 3,
+                    "disorder" | "default" => 2,
                     _ => 1,
                 };
-                Ok((opened, false))
+                Ok((opened, false, Some(100)))
             }
         })
         .unwrap();
@@ -416,7 +358,8 @@ mod tests {
         let best = out.best().unwrap();
         assert_eq!(best.id, "disorder");
         assert_eq!(best.name, "Reverse order");
-        assert_eq!(best.opened, 3);
+        assert_eq!(best.opened, 2);
+        assert_eq!(best.ms, Some(100), "sure bilgi amacli tasinir");
     }
 
     #[test]
@@ -426,9 +369,7 @@ mod tests {
         assert_eq!(scope.mode, ScopeMode::Smart);
         assert!(!scope.learning);
         assert!(scope.targets.matches("discord.com"));
-        assert!(scope.targets.matches("gateway.discord.gg"));
         assert!(scope.targets.matches("www.roblox.com"));
-        assert!(scope.targets.matches("clientsettingscdn.roblox.com"));
         assert!(scope.targets.matches("www.wattpad.com"));
         assert!(scope.targets.matches("cloudflare-dns.com"));
         assert!(scope.targets.matches("dns.google"));

@@ -11,7 +11,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use shared::ipc::{self, ClientMessage, ServerMessage};
+use shared::ipc::{self, ClientMessage, Request, ServerMessage};
 
 use crate::controller::Controller;
 
@@ -62,7 +62,7 @@ fn accept_loop(listener: UnixListener, ctrl: Arc<Controller>, stop: Arc<AtomicBo
         active.fetch_add(1, Ordering::SeqCst);
         let (ctrl, active) = (ctrl.clone(), active.clone());
         let spawned = std::thread::Builder::new().name("ipc-istemci".into()).stack_size(256 * 1024).spawn(move || {
-            serve(stream, &ctrl);
+            serve(stream, ctrl);
             active.fetch_sub(1, Ordering::SeqCst);
         });
         if spawned.is_err() {
@@ -71,7 +71,7 @@ fn accept_loop(listener: UnixListener, ctrl: Arc<Controller>, stop: Arc<AtomicBo
     }
 }
 
-fn serve(stream: UnixStream, ctrl: &Controller) {
+fn serve(stream: UnixStream, ctrl: Arc<Controller>) {
     let id = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
     let Ok(mut writer) = stream.try_clone() else { return };
     // Yazici kendi is parcaciginda: yavas istemci hizmeti bekletmez.
@@ -86,6 +86,31 @@ fn serve(stream: UnixStream, ctrl: &Controller) {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut buf = Vec::with_capacity(4096);
     while let Ok(Some(msg)) = ipc::read_message::<ClientMessage>(&mut reader, &mut buf) {
+        // Uzun olcumler ayri is parcaciginda: iptal istegi sirada beklemez.
+        if matches!(msg.request, Request::BenchDns | Request::SitePing | Request::FindMethod) {
+            match msg.request {
+                Request::BenchDns => ctrl.arm_bench(),
+                Request::SitePing => ctrl.arm_ping(),
+                Request::FindMethod => ctrl.arm_search(),
+                _ => {}
+            }
+            let (ctrl2, tx2, req, rid) = (ctrl.clone(), tx.clone(), msg.request.clone(), msg.id);
+            let spawned = std::thread::Builder::new()
+                .name("olcum".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    let response = ctrl2.handle(req, Some((id, &tx2)));
+                    let _ = tx2.send(ServerMessage::Reply { id: rid, response });
+                });
+            if spawned.is_ok() {
+                continue;
+            }
+            let response = shared::ipc::Response::Error { message: "Ölçüm başlatılamadı.".into() };
+            if tx.send(ServerMessage::Reply { id: msg.id, response }).is_err() {
+                break;
+            }
+            continue;
+        }
         let response = ctrl.handle(msg.request, Some((id, &tx)));
         if tx.send(ServerMessage::Reply { id: msg.id, response }).is_err() {
             break;
