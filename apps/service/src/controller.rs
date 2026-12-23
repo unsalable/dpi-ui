@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dnsclient::failover::DnsHealth;
 use engine::{DnsMode, Processor, Redirect};
 use shared::config::{ActiveDns, AppConfig};
 use shared::ipc::{Conflict, EngineState, EngineStatus, Event, LearnedHost, Request, Response, ServerMessage, StateSnapshot, StatsSnapshot};
@@ -185,23 +186,19 @@ impl Controller {
                     self.schedule_retry();
                 }
             }
-            EngineMsg::DnsHealth { ok } => {
+            EngineMsg::DnsHealth { health } => {
                 if inner.status.state != EngineState::On {
                     return;
                 }
-                inner.status.message =
-                    (!ok).then(|| {
-                        t!(
-                            "Şifreli DNS'e ulaşılamıyor; geçici olarak sistem DNS'i kullanılıyor.",
-                            "Can't reach encrypted DNS; using the system DNS for now."
-                        )
-                    });
+                let ok = health == DnsHealth::Ok;
+                let fallback = inner.config.dns.fallback_to_system;
+                inner.status.message = (!ok).then(|| shared::dns::trouble_message(health == DnsHealth::Intercepted, fallback));
                 if ok {
                     info!("Şifreli DNS yeniden erişilebilir.");
                     // Kesinti sirasinda sistem DNS'inden onbellege giren yanitlari at.
                     crate::dns::flush::flush_system_cache();
                 } else {
-                    warn!("Şifreli DNS'e ulaşılamıyor; sistem DNS'ine düşüldü.");
+                    warn!("Şifreli DNS kullanılamıyor ({health:?}); sistem DNS'ine düşme: {fallback}.");
                 }
                 let status = inner.status.clone();
                 broadcast(&mut inner, Event::Engine { status });

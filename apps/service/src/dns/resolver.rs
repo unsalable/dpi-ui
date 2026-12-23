@@ -3,28 +3,27 @@
 //! Akis: sorgu (motor yakaladi, gonderilmedi) -> yerel ad / VPN / onbellek kontrolu
 //! -> DoH -> yanit gelen paket olarak enjekte edilir. Her basarisizlikta guvenli
 //! taraf: orijinal sorgu oldugu gibi gonderilir (sistem DNS'i), internet kesilmez.
-//! Secili sunucu ust uste 3 kez yanit vermezse 30 sn boyunca yedek sifreli sunucu
-//! kullanilir; o da yoksa ya da yanit vermezse sistem DNS'ine birakilir. Sistem DNS'i
-//! engelli sitelere yanlis yanit dondurdugu icin yedek sunucu once gelir.
+//! Secili sunucu yanit vermezse yedek sifreli sunucu kullanilir (`dnsclient::failover`); o da
+//! yoksa ya da yanit vermezse sistem DNS'ine birakilir. Sistem DNS'i engelli sitelere yanlis
+//! yanit dondurdugu icin yedek sunucu once gelir.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use engine::IpPacket;
 use windivert::{Address, Handle};
 
 use super::cache::{Cache, NEGATIVE_TTL};
 use super::doh::DohClient;
+use super::failover::{Failover, HealthCallback, Server};
 use super::message;
 use super::vpn::VpnDetector;
 
 const WORKERS: usize = 4;
 const QUEUE: usize = 256;
 const CACHE_ENTRIES: usize = 1024;
-const FAILS_BEFORE_DEGRADE: u32 = 3;
-const DEGRADE_FOR: Duration = Duration::from_secs(30);
 
 pub struct DnsJob {
     pub packet: Vec<u8>,
@@ -39,62 +38,19 @@ pub struct DnsStats {
     pub passed: AtomicU64,
 }
 
-/// Cozucu sagligi degisince denetleyiciye bildirilir.
-pub type HealthCallback = Arc<dyn Fn(bool) + Send + Sync>;
-
 pub struct Options {
     pub fallback_to_system: bool,
     pub skip_on_vpn: bool,
 }
 
-#[derive(Default)]
-struct Health {
-    fails: u32,
-    degraded_until: Option<Instant>,
-}
-
-/// Bir sifreli DNS sunucusu ve kendi sagligi.
-struct Upstream {
-    client: DohClient,
-    health: Mutex<Health>,
-}
-
-impl Upstream {
-    fn new(client: DohClient) -> Self {
-        Self { client, health: Mutex::new(Health::default()) }
-    }
-
-    fn degraded(&self, now: Instant) -> bool {
-        self.health.lock().unwrap().degraded_until.is_some_and(|u| now < u)
-    }
-
-    fn record(&self, ok: bool) {
-        let mut h = self.health.lock().unwrap();
-        if ok {
-            h.fails = 0;
-            h.degraded_until = None;
-        } else {
-            h.fails += 1;
-            if h.fails >= FAILS_BEFORE_DEGRADE {
-                h.degraded_until = Some(Instant::now() + DEGRADE_FOR);
-                h.fails = 0;
-                self.client.reset();
-            }
-        }
-    }
-}
-
 struct Shared {
     handle: Arc<Handle>,
     /// Once secili sunucu, sonra (varsa) yedek.
-    upstreams: Vec<Upstream>,
+    upstreams: Failover,
     cache: Mutex<Cache>,
-    /// Son bildirilen durum: sifreli DNS yanit verebiliyor mu?
-    healthy: Mutex<bool>,
     vpn: VpnDetector,
     stats: Arc<DnsStats>,
     opts: Options,
-    on_health: HealthCallback,
 }
 
 pub struct Resolver {
@@ -108,13 +64,11 @@ impl Resolver {
         let stats = Arc::new(DnsStats::default());
         let shared = Arc::new(Shared {
             handle,
-            upstreams: std::iter::once(client).chain(backup).map(Upstream::new).collect(),
+            upstreams: Failover::new(std::iter::once(client).chain(backup).map(|c| Box::new(c) as Box<dyn Server>).collect(), Some(on_health)),
             cache: Mutex::new(Cache::new(CACHE_ENTRIES)),
-            healthy: Mutex::new(true),
             vpn: VpnDetector::default(),
             stats: stats.clone(),
             opts,
-            on_health,
         });
         let rx = Arc::new(Mutex::new(rx));
         for i in 0..WORKERS {
@@ -171,53 +125,28 @@ fn handle_job(s: &Shared, job: DnsJob) {
     // DoH'ta onbellek dostu olsun diye kimlik 0 gonderilir (RFC 8484 4.1).
     let mut upstream = payload.to_vec();
     message::set_id(&mut upstream, 0);
-    let mut tried = false;
-    for u in &s.upstreams {
-        if u.degraded(now) {
-            continue;
-        }
-        tried = true;
-        match u.client.resolve(&upstream) {
-            Ok(mut resp) if resp.len() >= 12 => {
-                u.record(true);
-                report_health(s, true);
-                let ttl = match message::rcode(&resp) {
-                    Some(0) => message::min_answer_ttl(&resp).unwrap_or(NEGATIVE_TTL),
-                    Some(3) => NEGATIVE_TTL,
-                    _ => 0,
-                };
-                if ttl > 0 {
-                    s.cache.lock().unwrap().put(&q.name, q.qtype, q.qclass, &resp, ttl, now);
-                }
-                message::set_id(&mut resp, q.id);
-                return inject(s, &job, &ip, payload, &resp, q.udp_size);
+    match s.upstreams.resolve(&upstream) {
+        Ok(mut resp) => {
+            let ttl = match message::rcode(&resp) {
+                Some(0) => message::min_answer_ttl(&resp).unwrap_or(NEGATIVE_TTL),
+                Some(3) => NEGATIVE_TTL,
+                _ => 0,
+            };
+            if ttl > 0 {
+                s.cache.lock().unwrap().put(&q.name, q.qtype, q.qclass, &resp, ttl, now);
             }
-            Ok(_) | Err(_) => u.record(false),
+            message::set_id(&mut resp, q.id);
+            return inject(s, &job, &ip, payload, &resp, q.udp_size);
         }
-    }
-    if tried {
-        s.stats.failures.fetch_add(1, Ordering::Relaxed);
-    }
-    // Hicbir sifreli sunucu yanit vermedi. Tek seferlik hatada degil, hepsi beklemeye
-    // alininca "ulasilamiyor" bildirilir.
-    let later = Instant::now();
-    if s.upstreams.iter().all(|u| u.degraded(later)) {
-        report_health(s, false);
+        Err(e) if e.tried => {
+            s.stats.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(_) => {}
     }
     if s.opts.fallback_to_system {
         pass_through(s, &job);
     }
     // Geri dusme kapaliysa sorgu yanitsiz kalir; istemci yeniden dener.
-}
-
-fn report_health(s: &Shared, ok: bool) {
-    let mut h = s.healthy.lock().unwrap();
-    if *h == ok {
-        return;
-    }
-    *h = ok;
-    drop(h);
-    (s.on_health)(ok);
 }
 
 /// Yaniti, sorgunun adres/portlari ters cevrilmis gelen UDP paketi olarak enjekte eder.

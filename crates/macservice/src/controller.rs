@@ -12,6 +12,8 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dnsclient::doh::DohClient;
+use dnsclient::failover::{DnsHealth, Failover, HealthCallback, Server};
 use proxy::pac::PacScope;
 use proxy::{DohResolver, Options, Proxy, Resolve, SystemResolver, UdpResolver, presets};
 use shared::config::{ActiveDns, AppConfig, UpdateChannel, UpdateMode};
@@ -45,6 +47,8 @@ struct Inner {
     proxy: Option<Proxy>,
     sys: Box<dyn SystemProxy>,
     pac_version: u64,
+    /// Kacinci baglanti: eski cozucunun gec gelen saglik bildirimi yok sayilir.
+    session: u64,
     subscribers: Vec<(u64, SyncSender<ServerMessage>)>,
     update: UpdateStatus,
     /// Elle kurulum icin disk goruntusu (imzali paket yoksa). Android'de yok.
@@ -71,11 +75,17 @@ pub fn active_method(cfg: &AppConfig) -> &'static presets::Method {
     presets::method_or_default(&cfg.proxy_method)
 }
 
-fn resolver(cfg: &AppConfig) -> Result<Arc<dyn Resolve>, String> {
+fn resolver(cfg: &AppConfig, on_health: Option<HealthCallback>) -> Result<Arc<dyn Resolve>, String> {
     let fallback = cfg.dns.fallback_to_system;
     Ok(match cfg.active_dns() {
         ActiveDns::Off => Arc::new(SystemResolver),
-        ActiveDns::Encrypted { url, bootstrap, .. } => Arc::new(DohResolver::new(&url, &bootstrap, fallback)?),
+        ActiveDns::Encrypted { url, bootstrap, .. } => {
+            let mut servers: Vec<Box<dyn Server>> = vec![Box::new(DohClient::new(&url, &bootstrap)?)];
+            if let Some(b) = shared::dns::backup_for(&url) {
+                servers.push(Box::new(DohClient::new(b.doh_url, &b.bootstrap())?));
+            }
+            Arc::new(DohResolver::with_servers(Failover::new(servers, on_health), fallback))
+        }
         ActiveDns::Redirect { v4, v6, .. } => {
             let servers: Vec<SocketAddr> =
                 v4.map(|(a, p)| SocketAddr::from((a, p))).into_iter().chain(v6.map(|(a, p)| SocketAddr::from((a, p)))).collect();
@@ -121,6 +131,7 @@ impl Controller {
                 proxy: None,
                 sys,
                 pac_version: 0,
+                session: 0,
                 subscribers: Vec::new(),
                 update: UpdateStatus::default(),
                 update_url: None,
@@ -298,7 +309,14 @@ impl Controller {
         if let Some(p) = inner.proxy.take() {
             p.stop();
         }
-        let resolver = resolver(&inner.config)?;
+        inner.session += 1;
+        let (me, session) = (self.me.clone(), inner.session);
+        let on_health: HealthCallback = Arc::new(move |h| {
+            if let Some(ctrl) = me.upgrade() {
+                ctrl.dns_health(session, h);
+            }
+        });
+        let resolver = resolver(&inner.config, Some(on_health))?;
         let desync = active_method(&inner.config).desync();
         let mut opts = Options::new(self.port, desync.clone(), resolver.clone());
         let proxy = match Proxy::start(opts) {
@@ -323,6 +341,24 @@ impl Controller {
         let status = inner.status.clone();
         broadcast(inner, Event::Engine { status });
         Ok(())
+    }
+
+    /// Sifreli DNS'in durumu degisti: bagliyken ana ekranda uyari gosterilir ya da kalkar.
+    fn dns_health(&self, session: u64, health: DnsHealth) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.session != session || inner.status.state != EngineState::On {
+            return;
+        }
+        let fallback = inner.config.dns.fallback_to_system;
+        if health == DnsHealth::Ok {
+            info!("Şifreli DNS yeniden erişilebilir.");
+            inner.status.message = None;
+        } else {
+            warn!("Şifreli DNS kullanılamıyor ({health:?}); sistem DNS'ine düşme: {fallback}.");
+            inner.status.message = Some(shared::dns::trouble_message(health == DnsHealth::Intercepted, fallback));
+        }
+        let status = inner.status.clone();
+        broadcast(&mut inner, Event::Engine { status });
     }
 
     fn stop(inner: &mut Inner) {
@@ -407,7 +443,7 @@ impl Controller {
     fn run_find_method(&self) -> Response {
         use std::sync::atomic::Ordering;
         let cfg = self.config();
-        let resolver = match resolver(&cfg) {
+        let resolver = match resolver(&cfg, None) {
             Ok(r) => r,
             Err(message) => return Response::Error { message },
         };

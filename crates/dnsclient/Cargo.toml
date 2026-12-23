@@ -12,3 +12,7 @@ test-helpers = []
 [dependencies]
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.10"
+
+[dev-dependencies]
+# Sertifikayi degistiren ag (okul/is yeri guvenlik duvari) taklidi.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }

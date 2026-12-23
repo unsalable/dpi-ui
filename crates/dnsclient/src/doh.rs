@@ -20,6 +20,11 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 const POOL: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bir sorgunun butun denemeleri: bu sure dolunca yeni deneme baslamaz. Baglantiyi sessizce
+/// dusuren aglarda (okul/is yeri guvenlik duvari) sorgu basina 18-36 sn bekleniyordu.
+const QUERY_BUDGET: Duration = Duration::from_secs(5);
+/// Butcenin sonunda kurulan baglantiya da yanit icin en az bu kadar sure taninir.
+const MIN_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Havuzdaki baglanti bu kadar bos kaldiysa kullanilmaz (CGNAT esleme suresi kisa olabilir).
 const POOL_IDLE: Duration = Duration::from_secs(20);
 /// Havuzdan alinan baglantida yanit bu surede gelmezse yeni baglanti denenir.
@@ -28,6 +33,34 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 
 type Conn = StreamOwned<ClientConnection, TcpStream>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DohError {
+    pub message: String,
+    /// Sunucu yerine baskasinin sertifikasi geldi: ag, TLS baglantisinin arasina giriyor.
+    pub intercepted: bool,
+}
+
+impl From<String> for DohError {
+    fn from(message: String) -> Self {
+        Self { message, intercepted: false }
+    }
+}
+
+impl From<&str> for DohError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+fn io_error(e: std::io::Error) -> DohError {
+    use rustls::{CertificateError as C, Error};
+    let intercepted = matches!(
+        e.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+        Some(Error::InvalidCertificate(C::UnknownIssuer | C::NotValidForName | C::NotValidForNameContext { .. }))
+    );
+    DohError { message: e.to_string(), intercepted }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -108,28 +141,43 @@ impl DohClient {
         self.resolve_cancellable(query, &NEVER)
     }
 
+    /// `resolve` gibi; hatanin nedeni de doner.
+    pub fn try_resolve(&self, query: &[u8]) -> Result<Vec<u8>, DohError> {
+        self.attempt(query, &std::sync::atomic::AtomicBool::new(false))
+    }
+
     /// Iptal denemeler arasinda kontrol edilir; surmekte olan baglanti en fazla `CONNECT_TIMEOUT` surer.
     pub fn resolve_cancellable(
         &self,
         query: &[u8],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Vec<u8>, String> {
-        use std::sync::atomic::Ordering;
-        let mut last = String::from("bağlantı kurulamadı");
+        self.attempt(query, cancel).map_err(|e| e.message)
+    }
+
+    fn attempt(&self, query: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, DohError> {
+        let deadline = Instant::now() + QUERY_BUDGET;
+        let mut last = DohError::from("bağlantı kurulamadı");
         for attempt in 0..3 {
+            if attempt > 0 && Instant::now() >= deadline {
+                break;
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err("iptal edildi".into());
             }
             // Ilk deneme havuzdan; havuzdaki baglanti sunucuca kapatilmis olabilir.
             let pooled = if attempt == 0 { self.take_pooled() } else { None };
-            let reused = pooled.is_some();
             let mut conn = match pooled {
                 Some(c) => {
                     let _ = c.sock.set_read_timeout(Some(POOLED_READ_TIMEOUT));
                     c
                 }
-                None => match self.connect(cancel) {
-                    Ok(c) => c,
+                None => match self.connect(cancel, deadline) {
+                    Ok(c) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        let _ = c.sock.set_read_timeout(Some(left.clamp(MIN_READ_TIMEOUT, IO_TIMEOUT)));
+                        c
+                    }
                     Err(e) => {
                         last = e;
                         continue;
@@ -138,9 +186,6 @@ impl DohClient {
             };
             match self.exchange(&mut conn, query) {
                 Ok((body, keep)) => {
-                    if reused {
-                        let _ = conn.sock.set_read_timeout(Some(IO_TIMEOUT));
-                    }
                     if keep {
                         let mut pool = self.pool.lock().unwrap();
                         if pool.len() < POOL {
@@ -149,6 +194,8 @@ impl DohClient {
                     }
                     return Ok(body);
                 }
+                // Sertifika yeniden denemekle degismez.
+                Err(e) if e.intercepted => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -167,19 +214,22 @@ impl DohClient {
         self.pool.lock().unwrap().clear();
     }
 
-    fn connect(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<Conn, String> {
+    fn connect(&self, cancel: &std::sync::atomic::AtomicBool, deadline: Instant) -> Result<Conn, DohError> {
         let start = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut last = String::new();
+        let mut last = String::from("bağlantı kurulamadı");
         for i in 0..self.addrs.len() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("iptal edildi".into());
             }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
             let ip = self.addrs[(start + i) % self.addrs.len()];
             let addr = SocketAddr::new(ip, self.port);
-            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(left)) {
                 Ok(sock) => {
                     let _ = sock.set_nodelay(true);
-                    let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
                     let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
                     let conn = ClientConnection::new(self.tls.clone(), self.server_name.clone()).map_err(|e| e.to_string())?;
                     return Ok(StreamOwned::new(conn, sock));
@@ -187,10 +237,10 @@ impl DohClient {
                 Err(e) => last = format!("{addr}: {e}"),
             }
         }
-        Err(last)
+        Err(last.into())
     }
 
-    fn exchange(&self, conn: &mut Conn, query: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    fn exchange(&self, conn: &mut Conn, query: &[u8]) -> Result<(Vec<u8>, bool), DohError> {
         if self.mode == Mode::Tls {
             return exchange_dot(conn, query).map(|r| (r, true));
         }
@@ -203,8 +253,8 @@ impl DohClient {
         let mut req = Vec::with_capacity(head.len() + query.len());
         req.extend_from_slice(head.as_bytes());
         req.extend_from_slice(query);
-        conn.write_all(&req).map_err(|e| e.to_string())?;
-        conn.flush().map_err(|e| e.to_string())?;
+        conn.write_all(&req).map_err(io_error)?;
+        conn.flush().map_err(io_error)?;
 
         // Baslik.
         let mut buf = Vec::with_capacity(1024);
@@ -216,7 +266,7 @@ impl DohClient {
             if buf.len() > MAX_HEADER {
                 return Err("HTTP başlığı çok büyük".into());
             }
-            let n = conn.read(&mut chunk).map_err(|e| e.to_string())?;
+            let n = conn.read(&mut chunk).map_err(io_error)?;
             if n == 0 {
                 return Err("sunucu bağlantıyı kapattı".into());
             }
@@ -226,7 +276,7 @@ impl DohClient {
         let mut lines = header.split("\r\n");
         let status = lines.next().unwrap_or("");
         if !status.starts_with("http/1.1 200") && !status.starts_with("http/1.0 200") {
-            return Err(format!("DoH sunucusu yanıtı: {}", status.trim()));
+            return Err(format!("DoH sunucusu yanıtı: {}", status.trim()).into());
         }
         let mut length = None;
         let mut chunked = false;
@@ -250,7 +300,7 @@ impl DohClient {
                 if body.len() > MAX_BODY {
                     return Err("DoH yanıtı çok büyük".into());
                 }
-                let n = conn.read(&mut chunk).map_err(|e| e.to_string())?;
+                let n = conn.read(&mut chunk).map_err(io_error)?;
                 if n == 0 {
                     return Err("yanıt yarıda kesildi".into());
                 }
@@ -262,7 +312,7 @@ impl DohClient {
             return Err("DoH yanıtı çok büyük".into());
         }
         while body.len() < len {
-            let n = conn.read(&mut chunk).map_err(|e| e.to_string())?;
+            let n = conn.read(&mut chunk).map_err(io_error)?;
             if n == 0 {
                 return Err("yanıt yarıda kesildi".into());
             }
@@ -274,20 +324,20 @@ impl DohClient {
 }
 
 /// DoT: 2 bayt uzunluk + mesaj; yanit da ayni bicimde.
-fn exchange_dot(conn: &mut Conn, query: &[u8]) -> Result<Vec<u8>, String> {
+fn exchange_dot(conn: &mut Conn, query: &[u8]) -> Result<Vec<u8>, DohError> {
     let mut req = Vec::with_capacity(2 + query.len());
     req.extend_from_slice(&(query.len() as u16).to_be_bytes());
     req.extend_from_slice(query);
-    conn.write_all(&req).map_err(|e| e.to_string())?;
-    conn.flush().map_err(|e| e.to_string())?;
+    conn.write_all(&req).map_err(io_error)?;
+    conn.flush().map_err(io_error)?;
     let mut len = [0u8; 2];
-    conn.read_exact(&mut len).map_err(|e| e.to_string())?;
+    conn.read_exact(&mut len).map_err(io_error)?;
     let len = u16::from_be_bytes(len) as usize;
     if len < 12 {
         return Err("geçersiz DoT yanıtı".into());
     }
     let mut body = vec![0u8; len];
-    conn.read_exact(&mut body).map_err(|e| e.to_string())?;
+    conn.read_exact(&mut body).map_err(io_error)?;
     Ok(body)
 }
 

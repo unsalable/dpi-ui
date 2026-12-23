@@ -2,6 +2,8 @@
 //! icin gereken bilgiyi tasir. DoH'ta adres cozumlemesi gerekmesin diye baslangic
 //! (bootstrap) IP'leri sabittir; TLS baglantisi bu IP'lere, SNI ise `doh_host`'a gider.
 
+use crate::t;
+
 #[derive(Clone, Copy, Debug)]
 pub struct DnsPreset {
     pub id: &'static str,
@@ -167,8 +169,49 @@ pub const PRESETS: &[DnsPreset] = &[
     },
 ];
 
+impl DnsPreset {
+    /// Sifreli sunucunun baslangic IP'leri (once IPv4).
+    pub fn bootstrap(&self) -> Vec<std::net::IpAddr> {
+        self.bootstrap_v4.iter().chain(self.bootstrap_v6).filter_map(|s| s.parse().ok()).collect()
+    }
+}
+
 pub fn preset(id: &str) -> Option<&'static DnsPreset> {
     PRESETS.iter().find(|p| p.id.eq_ignore_ascii_case(id))
+}
+
+/// Secili sifreli sunucu yanit vermezse denenecek yedek: Google icin Cloudflare, digerleri icin
+/// Google. Aile filtreli sunucuda yedek yok (filtre atlanmasin).
+pub fn backup_for(primary_url: &str) -> Option<&'static DnsPreset> {
+    let host = url_host(primary_url).unwrap_or("").to_ascii_lowercase();
+    if host == preset("cloudflare-family")?.doh_host() {
+        return None;
+    }
+    let google = preset("google")?;
+    if host == google.doh_host() { preset("cloudflare") } else { Some(google) }
+}
+
+/// Bagliyken ana ekranda gosterilen uyari. `intercepted`: ag sertifikayi degistiriyor;
+/// `fallback`: "sistem DNS'ine dus" acik.
+pub fn trouble_message(intercepted: bool, fallback: bool) -> String {
+    match (intercepted, fallback) {
+        (true, true) => t!(
+            "Bu ağ şifreli bağlantıları denetliyor (okul ya da iş yeri ağı olabilir). Sistem DNS'i kullanılıyor; bazı siteler açılmayabilir ya da sertifika hatası verebilir.",
+            "This network inspects encrypted connections (it may be a school or work network). Using the system DNS; some sites may not open or may show certificate errors."
+        ),
+        (true, false) => t!(
+            "Bu ağ şifreli bağlantıları denetliyor (okul ya da iş yeri ağı olabilir). Şifreli DNS kullanılamıyor; siteler açılmayabilir.",
+            "This network inspects encrypted connections (it may be a school or work network). Encrypted DNS can't be used; sites may not open."
+        ),
+        (false, true) => t!(
+            "Şifreli DNS'e ulaşılamıyor; geçici olarak sistem DNS'i kullanılıyor.",
+            "Can't reach encrypted DNS; using the system DNS for now."
+        ),
+        (false, false) => t!(
+            "Şifreli DNS'e ulaşılamıyor; siteler açılmayabilir.",
+            "Can't reach encrypted DNS; sites may not open."
+        ),
+    }
 }
 
 /// `https://host[:port]/yol` ya da `tls://host[:port]` icinden host'u cikarir.

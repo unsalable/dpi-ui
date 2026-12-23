@@ -32,7 +32,7 @@ pub enum EngineMsg {
     /// Dongu kendiliginden durdu (kurtarilamaz hata).
     Stopped { error: String },
     /// Sifreli DNS'e ulasilabilirlik degisti.
-    DnsHealth { ok: bool },
+    DnsHealth { health: dns::failover::DnsHealth },
 }
 
 /// Sifreli DNS ayarlari (yakalama modunda).
@@ -86,8 +86,8 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
     let resolver = dns_setup.and_then(|d| match dns::doh::DohClient::new(&d.url, &d.bootstrap) {
         Ok(client) => {
             let tx = tx.clone();
-            let cb: dns::resolver::HealthCallback = Arc::new(move |ok| {
-                let _ = tx.send(EngineMsg::DnsHealth { ok });
+            let cb: dns::failover::HealthCallback = Arc::new(move |health| {
+                let _ = tx.send(EngineMsg::DnsHealth { health });
             });
             let backup = dns::backup_client(&d.url);
             let resolver = dns::Resolver::start(handle.clone(), client, backup, d.options, cb);
