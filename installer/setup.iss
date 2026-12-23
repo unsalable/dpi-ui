@@ -31,7 +31,9 @@ AppSupportURL=https://github.com/unsalable/dpi-ui
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-DisableDirPage=auto
+; Motor SYSTEM olarak calisir: Program Files disinda (or. D:\) standart kullanicilar exe'yi
+; degistirebilir ve SYSTEM yetkisi kazanabilirdi. Onceki kurulumun klasoru guncellemede korunur.
+DisableDirPage=yes
 DisableReadyPage=yes
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}

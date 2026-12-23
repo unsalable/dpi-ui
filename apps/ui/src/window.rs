@@ -1131,6 +1131,7 @@ fn category_title(id: &str) -> String {
         "roblox" => "Roblox".into(),
         "wattpad" => "Wattpad".into(),
         "vpn" => t!("VPN sağlayıcılarının siteleri", "VPN providers' sites"),
+        "other" => t!("Diğer (Pastebin, Azar)", "Other (Pastebin, Azar)"),
         _ => t!("Diğer", "Other"),
     }
 }

@@ -43,8 +43,11 @@ impl App {
     /// `auto_connect`: ayardaki "acilista otomatik baglan" uygulansin mi (arayuz hizmeti yalnizca
     /// bir ayari kaydetmek icin baslattiysa hayir).
     fn start(as_service: bool, auto_connect: bool) -> App {
-        store::ensure_data_dir();
-        log::init(!as_service, Some(shared::paths::log_dir().join("service.log")));
+        let warnings = store::ensure_data_dir();
+        log::init(!as_service, store::data_dir_safe().then(|| shared::paths::log_dir().join("service.log")));
+        for w in warnings {
+            warn!("Güvenlik: {w}");
+        }
         info!("{} motoru {} başlıyor ({}).", shared::PRODUCT_NAME, shared::VERSION, if as_service { "hizmet" } else { "konsol" });
 
         let exe_dir = shared::paths::exe_dir().unwrap_or_default();
@@ -139,6 +142,12 @@ fn run_console() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a.eq_ignore_ascii_case(flag));
+    // Klasoru degistiren degisken yalnizca gelistirme icin: yetkili calisan hizmet ve kurulum
+    // kullanicinin ortamindan gelen bir yola yazmamali.
+    if has("--service") || has("--install") {
+        // SAFETY: surecin ilk isi; baska is parcacigi yok.
+        unsafe { std::env::remove_var("GDPI3_DATA_DIR") };
+    }
 
     let code = if has("--service") {
         match service_dispatcher::start(shared::SERVICE_NAME, ffi_service_main) {
@@ -154,9 +163,11 @@ fn main() {
     } else if has("--install") {
         // Ilk kurulum: uygulamanin dili kurulumda secilen dil olur (--lang tr|en). Ayar dosyasi
         // zaten varsa (guncelleme) kullanicinin secimine dokunulmaz.
+        for w in store::ensure_data_dir() {
+            eprintln!("{w}");
+        }
         let lang = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1));
         if let Some(lang) = lang.filter(|_| !shared::paths::config_file().exists()) {
-            store::ensure_data_dir();
             let language = if lang.eq_ignore_ascii_case("en") { Language::English } else { Language::Turkish };
             let _ = store::save_config(&AppConfig { language, ..AppConfig::default() });
         }
