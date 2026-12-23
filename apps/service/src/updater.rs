@@ -183,7 +183,9 @@ pub fn install(ctrl: &Arc<Controller>, by_user: bool) -> Result<(), String> {
         return Ok(());
     }
     let installer = shared::paths::update_installer();
-    if !std::fs::read(&installer).is_ok_and(|d| sha256(&d).eq_ignore_ascii_case(expected)) {
+    // Dosya, kurulum baslayana kadar yazmaya ve silmeye kapali tutulur: denetlenen paketle
+    // calistirilan paket ayni kalir.
+    let Some(locked) = open_verified(&installer, expected) else {
         let _ = std::fs::remove_file(&installer);
         warn!("Güncelleme paketi doğrulanamadı; silindi.");
         ctrl.set_update(
@@ -194,7 +196,7 @@ pub fn install(ctrl: &Arc<Controller>, by_user: bool) -> Result<(), String> {
         );
         updater.installing.store(false, Ordering::SeqCst);
         return Err("paket doğrulanamadı".into());
-    }
+    };
 
     let note = Relaunch { version: version.clone(), sessions: ctrl.ui_sessions() };
     let _ = std::fs::write(shared::paths::update_relaunch_file(), serde_json::to_vec(&note).unwrap_or_default());
@@ -208,7 +210,9 @@ pub fn install(ctrl: &Arc<Controller>, by_user: bool) -> Result<(), String> {
     }
 
     let log = shared::paths::log_dir().join("update-setup.log");
-    let failure = match launch::run_installer(&installer, &log) {
+    let started = launch::run_installer(&installer, &log);
+    drop(locked);
+    let failure = match started {
         // Kurulum servisi durdurur ve bu surec onunla biter. Buraya donulduyse kurulum servise
         // dokunmadan bitti ya da takildi: kurulmamis sayilir.
         Ok(process) => {
@@ -232,6 +236,9 @@ pub fn install(ctrl: &Arc<Controller>, by_user: bool) -> Result<(), String> {
 /// Servis acilisi: kurulumdan once yazilan not varsa arayuzleri yeniden acar ve kurulumun
 /// tutup tutmadigini kaydeder (tutmadiysa o surum otomatik olarak yeniden denenmez).
 pub fn after_start(ctrl: &Arc<Controller>) {
+    if !crate::store::data_dir_safe() {
+        return;
+    }
     let path = shared::paths::update_relaunch_file();
     let Ok(text) = std::fs::read_to_string(&path) else { return };
     let _ = std::fs::remove_file(&path);
@@ -297,6 +304,9 @@ fn clear_failed() {
 
 /// Denetler, gerekirse indirir ve dogrular. `progress` ara durumlari (indirme yuzdesi) alir.
 pub fn check_and_download(current: &Version, beta: bool, progress: &mut dyn FnMut(UpdateState)) -> Result<UpdateState, String> {
+    if !crate::store::data_dir_safe() {
+        return Err(t!("Veri klasörü güvenli değil; güncelleme kurulamaz.", "The data folder isn't secure; updates can't be installed."));
+    }
     let current = current.clone();
     let found = match https::get(update::RELEASES_API, "application/vnd.github+json", 4 * 1024 * 1024, &mut |_, _| {}) {
         Ok(json) => {
@@ -319,7 +329,7 @@ pub fn check_and_download(current: &Version, beta: bool, progress: &mut dyn FnMu
     info!("Yeni sürüm bulundu: {} (şu an {current}).", candidate.version);
 
     let dir = shared::paths::update_dir();
-    crate::store::ensure_update_dir(&dir);
+    crate::store::ensure_update_dir(&dir).map_err(|e| t!("güncelleme klasörü hazırlanamadı: {e}", "couldn't prepare the update folder: {e}"))?;
     let installer = shared::paths::update_installer();
     if file_matches(&installer, &manifest) {
         crate::store::secure_update_file(&installer);
@@ -404,6 +414,18 @@ fn sha256(data: &[u8]) -> String {
     update::to_hex(ring::digest::digest(&ring::digest::SHA256, data).as_ref())
 }
 
+/// Paketi baskasinin degistiremeyecegi bicimde acar ve ozetini denetler. Tutamac acik kaldikca
+/// Windows dosyaya yazmayi, silmeyi ve yeniden adlandirmayi reddeder; okuma ve calistirma serbest.
+fn open_verified(path: &Path, expected: &str) -> Option<std::fs::File> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).ok()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).ok()?;
+    sha256(&data).eq_ignore_ascii_case(expected).then_some(file)
+}
+
 fn file_matches(path: &Path, m: &Manifest) -> bool {
     std::fs::read(path).is_ok_and(|d| d.len() as u64 == m.size && sha256(&d) == m.sha256)
 }
@@ -453,6 +475,26 @@ mod tests {
 
     fn manifest(version: &str) -> Vec<u8> {
         serde_json::to_vec(&Manifest { version: version.into(), file: update::INSTALLER_NAME.into(), size: 10, sha256: "0".repeat(64) }).unwrap()
+    }
+
+    /// Denetim ile calistirma arasinda paket degistirilemez, ama calistirilabilir.
+    #[test]
+    fn verified_package_cannot_be_swapped_while_held() {
+        let dir = std::env::temp_dir().join(format!("gdpi3-kilit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("paket.exe");
+        std::fs::copy(r"C:\Windows\System32\whoami.exe", &exe).unwrap();
+        let hash = sha256(&std::fs::read(&exe).unwrap());
+        assert!(open_verified(&exe, &"0".repeat(64)).is_none(), "ozeti tutmayan paket acilmaz");
+
+        let held = open_verified(&exe, &hash).unwrap();
+        assert!(std::fs::write(&exe, "baska").is_err(), "yazilamaz");
+        assert!(std::fs::remove_file(&exe).is_err(), "silinemez");
+        assert!(std::fs::rename(&exe, dir.join("b.exe")).is_err(), "adi degismez");
+        assert!(std::fs::rename(&dir, dir.with_extension("x")).is_err(), "klasoru degismez");
+        assert!(std::process::Command::new(&exe).output().is_ok_and(|o| o.status.success()), "calistirilabilir");
+        drop(held);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

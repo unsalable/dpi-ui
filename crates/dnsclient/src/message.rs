@@ -82,6 +82,11 @@ fn read_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
             name.push('.');
         }
         for &b in label {
+            // Etiketin icindeki nokta ayirici degildir: "a.b" + "com" ile "a" + "b" + "com" ayni
+            // ada donusurse biri digerinin onbellekteki yanitini alirdi.
+            if matches!(b, b'.' | b'\\') {
+                name.push('\\');
+            }
             name.push(b.to_ascii_lowercase() as char);
         }
         if name.len() > 255 {
@@ -259,6 +264,16 @@ pub mod tests {
             r.extend_from_slice(&[0, 4, 104, 16, 0, i as u8]);
         }
         r
+    }
+
+    #[test]
+    fn dot_inside_a_label_is_not_a_separator() {
+        // "www.example" + "com" (tek etikette nokta) ile "www" + "example" + "com" ayri adlardir.
+        let mut odd = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 11];
+        odd.extend_from_slice(b"www.example\x03com\0\0\x01\0\x01");
+        let normal = parse_query(&build_query("www.example.com", 1)).unwrap();
+        assert_eq!(normal.name, "www.example.com");
+        assert_ne!(parse_query(&odd).unwrap().name, normal.name, "onbellekte ayni kayda dusmemeli");
     }
 
     #[test]

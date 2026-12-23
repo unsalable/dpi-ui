@@ -27,7 +27,7 @@ $out = Join-Path $PSScriptRoot 'out\proxy-live'
 New-Item -ItemType Directory -Force $out | Out-Null
 
 function Send-Pipe([string[]] $requests) {
-    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'GoodbyeDPI3', [System.IO.Pipes.PipeDirection]::InOut)
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'GoodbyeDPI3', [System.IO.Pipes.PipeAccessRights]0x12019B, [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification, [System.IO.HandleInheritability]::None)
     try { $pipe.Connect(2000) } catch { return @() }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $w = New-Object System.IO.StreamWriter($pipe, $utf8); $w.AutoFlush = $true

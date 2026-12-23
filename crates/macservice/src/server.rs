@@ -105,7 +105,7 @@ fn serve(stream: UnixStream, ctrl: Arc<Controller>) {
             if spawned.is_ok() {
                 continue;
             }
-            let response = shared::ipc::Response::Error { message: "Ölçüm başlatılamadı.".into() };
+            let response = shared::ipc::Response::Error { message: shared::t!("Ölçüm başlatılamadı.", "Couldn't start the test.") };
             if tx.send(ServerMessage::Reply { id: msg.id, response }).is_err() {
                 break;
             }

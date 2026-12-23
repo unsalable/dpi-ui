@@ -12,7 +12,8 @@ use crate::dns;
 use crate::i18n::Language;
 use crate::t;
 
-pub const CONFIG_VERSION: u32 = 1;
+/// 2: hazir listeye "other" kategorisi eklendi.
+pub const CONFIG_VERSION: u32 = 2;
 
 const MAX_CUSTOM_METHODS: usize = 64;
 const MAX_CUSTOM_DNS: usize = 32;
@@ -273,6 +274,10 @@ pub fn is_custom_id(id: &str) -> bool {
 impl AppConfig {
     /// Degerleri guvenli araliklara ceker; eksik/bozuk alanlari onarir.
     pub fn sanitized(mut self) -> Self {
+        // Eski ayarda yeni kategori yok: hazir listeyi kullananlara eklenir, hepsini kapatana eklenmez.
+        if self.version < 2 && !self.scope.categories.is_empty() && !self.scope.categories.iter().any(|c| c == "other") {
+            self.scope.categories.push("other".into());
+        }
         self.version = CONFIG_VERSION;
         self.custom_methods.truncate(MAX_CUSTOM_METHODS);
         for m in &mut self.custom_methods {
@@ -406,6 +411,10 @@ impl AppConfig {
             if let Some(h) = dns::url_host(&url) {
                 targets.insert(h);
             }
+            // Ana sunucuya ulasilamayinca yedege gecilir; o da ayni sekilde korunur.
+            if let Some(h) = dns::backup_for(&url).map(|b| b.doh_host()) {
+                targets.insert(h);
+            }
         }
         engine::Scope {
             mode: self.scope.mode,
@@ -422,6 +431,7 @@ impl AppConfig {
             || self.active_dns() != other.active_dns()
             || self.scope != other.scope
             || self.dns.skip_on_vpn != other.dns.skip_on_vpn
+            || self.dns.fallback_to_system != other.dns.fallback_to_system
     }
 }
 
@@ -455,6 +465,7 @@ mod tests {
         let scope = c.build_scope(vec!["learned.example".to_owned()]);
         assert!(scope.targets.matches("gateway.discord.gg"));
         assert!(scope.targets.matches("cloudflare-dns.com"), "DoH sunucusu hedeflerde");
+        assert!(scope.targets.matches("dns.google"), "yedek DoH sunucusu da hedeflerde");
         assert!(scope.learned.matches("learned.example"));
     }
 
@@ -474,6 +485,31 @@ mod tests {
         assert_eq!(s.scope.targets, vec!["discord.com".to_owned()]);
         assert_eq!(s.custom_methods[0].name, "Özel");
         assert_ne!(s.custom_methods[0].id, s.custom_methods[1].id);
+    }
+
+    /// "Sistem DNS'ine dus" motor acikken degistirilince hemen gecerli olmali.
+    #[test]
+    fn dns_options_restart_the_engine() {
+        let base = AppConfig::default();
+        assert!(!base.engine_differs(&base));
+        let mut c = base.clone();
+        c.dns.fallback_to_system = !c.dns.fallback_to_system;
+        assert!(base.engine_differs(&c));
+        let mut c = base.clone();
+        c.auto_connect = !c.auto_connect;
+        assert!(!base.engine_differs(&c), "motoru ilgilendirmeyen ayar yeniden baslatmaz");
+    }
+
+    #[test]
+    fn new_category_reaches_existing_settings_once() {
+        let load = |json: &str| serde_json::from_str::<AppConfig>(json).unwrap().sanitized();
+        let old = load(r#"{"version":1,"scope":{"categories":["discord","roblox"]}}"#);
+        assert_eq!(old.scope.categories, ["discord", "roblox", "other"]);
+        assert!(old.build_scope([]).targets.matches("pastebin.com"));
+        let off = load(r#"{"version":1,"scope":{"categories":[]}}"#);
+        assert!(off.scope.categories.is_empty(), "hazir listeyi kapatana eklenmez");
+        let removed = load(r#"{"version":2,"scope":{"categories":["discord"]}}"#);
+        assert_eq!(removed.scope.categories, ["discord"], "kullanicinin kapattigi geri gelmez");
     }
 
     #[test]

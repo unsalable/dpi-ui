@@ -6,7 +6,7 @@ param([Parameter(ValueFromRemainingArguments = $true)] [string[]] $Requests)
 if (-not $Requests) { $Requests = @("{'type':'hello','client':'probe','protocol':1}", "{'type':'getState'}") }
 $Requests = $Requests | ForEach-Object { $_.Replace("'", '"') }
 
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "GoodbyeDPI3", [System.IO.Pipes.PipeDirection]::InOut)
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "GoodbyeDPI3", [System.IO.Pipes.PipeAccessRights]0x12019B, [System.IO.Pipes.PipeOptions]::None, [System.Security.Principal.TokenImpersonationLevel]::Identification, [System.IO.HandleInheritability]::None)
 $pipe.Connect(3000)
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $writer = New-Object System.IO.StreamWriter($pipe, $utf8)

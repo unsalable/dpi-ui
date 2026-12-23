@@ -11,12 +11,18 @@ use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::CreateEventW;
+
+/// Istemcinin istedigi haklar: okuma ve yazma. GENERIC_WRITE kullanilmaz: pipe'ta "yeni sunucu
+/// ornegi acma" hakkini (0x4) da ister, servis onu kullanicilara vermez.
+pub const CLIENT_ACCESS: u32 = 0x0012_019B;
 
 /// Sahip olunan pipe tutamaci (dusurulunce kapanir).
 pub struct PipeHandle(HANDLE);
@@ -42,11 +48,12 @@ impl PipeHandle {
             let h = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    CLIENT_ACCESS,
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    // Karsi taraf bizim kimligimizle islem yapamaz, yalnizca kim oldugumuzu gorur.
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     std::ptr::null_mut(),
                 )
             };

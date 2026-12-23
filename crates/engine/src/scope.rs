@@ -185,8 +185,11 @@ pub const BUILTIN_TARGETS: &[(&str, &[&str])] = &[
             "hide.me",
             "surfshark.com",
             "cyberghostvpn.com",
+            "tunnelbear.com",
         ],
     ),
+    // Aralik 2026'da olculdu: ayni sunucuya baska adla baglanilabiliyor, bu adlarla kesiliyor.
+    ("other", &["pastebin.com", "azarlive.com"]),
 ];
 
 pub fn builtin_targets(categories: &[&str]) -> impl Iterator<Item = &'static str> {

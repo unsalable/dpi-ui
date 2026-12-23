@@ -92,8 +92,10 @@ impl Client {
             }
         };
         if !sent {
-            if let Some(cb) = self.inner.pending.lock().unwrap().remove(&id) {
-                cb(Response::Error { message: "Motor hizmetine bağlanılamadı.".into() });
+            // Kilit geri cagridan once birakilir: geri cagri yeni istek gonderirse kilitlenmesin.
+            let cb = self.inner.pending.lock().unwrap().remove(&id);
+            if let Some(cb) = cb {
+                cb(Response::Error { message: shared::t!("Motor hizmetine bağlanılamadı.", "Couldn't connect to the engine service.") });
             }
         }
     }
@@ -162,7 +164,8 @@ impl Client {
             loop {
                 match ipc::read_message::<ServerMessage>(&mut reader, &mut buf) {
                     Ok(Some(ServerMessage::Reply { id, response })) => {
-                        if let Some(cb) = self.inner.pending.lock().unwrap().remove(&id) {
+                        let cb = self.inner.pending.lock().unwrap().remove(&id);
+                        if let Some(cb) = cb {
                             cb(response);
                         }
                         if !first_state_sent {
@@ -181,7 +184,7 @@ impl Client {
             self.inner.protocol.store(0, Ordering::SeqCst);
             let waiting: Vec<Callback> = self.inner.pending.lock().unwrap().drain().map(|(_, cb)| cb).collect();
             for cb in waiting {
-                cb(Response::Error { message: "Motor hizmetiyle bağlantı koptu.".into() });
+                cb(Response::Error { message: shared::t!("Motor hizmetiyle bağlantı koptu.", "Lost the connection to the engine service.") });
             }
             if self.inner.stopped.load(Ordering::SeqCst) {
                 return;

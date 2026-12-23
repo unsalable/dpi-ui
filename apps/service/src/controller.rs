@@ -411,6 +411,16 @@ impl Controller {
     pub fn connect(&self) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         inner.want_on = true;
+        if self.searching.load(Ordering::SeqCst) {
+            // Arama kendi motorunu acip kapatiyor; ikinci motor ayni paketleri bir daha degistirir
+            // ve olcumu bozar. Arama bitince (`finish_search`) secilen yontemle baglanilir.
+            info!("Yöntem araması sürüyor; bitince bağlanılacak.");
+            inner.status.state = EngineState::Starting;
+            inner.status.message = None;
+            let status = inner.status.clone();
+            broadcast(&mut inner, Event::Engine { status });
+            return Ok(());
+        }
         self.start_engine(&mut inner)
     }
 
@@ -435,7 +445,7 @@ impl Controller {
                 std::thread::sleep(RETRY_EVERY);
                 let Some(ctrl) = me.upgrade() else { return };
                 let mut inner = ctrl.inner.lock().unwrap();
-                if !inner.want_on || inner.status.state != EngineState::Error {
+                if !inner.want_on || inner.status.state != EngineState::Error || ctrl.searching.load(Ordering::SeqCst) {
                     break;
                 }
                 if ctrl.try_start_engine(&mut inner, true).is_ok() {
@@ -540,10 +550,11 @@ impl Controller {
     fn set_config(&self, new: AppConfig) -> Result<(), String> {
         new.validate()?;
         let new = new.sanitized();
-        shared::i18n::set(new.language);
         let mut inner = self.inner.lock().unwrap();
-        let old = std::mem::replace(&mut inner.config, new.clone());
+        // Once diske: kaydedilemeyen ayar bellekte gecerliymis gibi kalmasin.
         store::save_config(&new).map_err(|e| t!("Ayarlar kaydedilemedi: {e}", "Couldn't save the settings: {e}"))?;
+        shared::i18n::set(new.language);
+        let old = std::mem::replace(&mut inner.config, new.clone());
 
         if old.start_with_windows != new.start_with_windows && self.as_service {
             if let Err(e) = scm::set_auto_start(new.start_with_windows) {
@@ -572,36 +583,35 @@ impl Controller {
             };
         }
         let result = self.run_find_method();
-        self.searching.store(false, Ordering::SeqCst);
+        self.finish_search();
         result
     }
 
+    /// Arama bitti (sonuc, hata ya da iptal): motor acik istenmisse guncel ayarla acilir. Bayrak
+    /// kilit altinda iner; araya giren "Bağlan" ya burada ya da `connect` icinde karsilanir.
+    fn finish_search(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        self.searching.store(false, Ordering::SeqCst);
+        if inner.want_on && inner.engine.is_none() {
+            let _ = self.start_engine(&mut inner);
+        }
+    }
+
     fn run_find_method(&self) -> Response {
-        let (cfg, was_on) = {
+        let cfg = {
             let mut inner = self.inner.lock().unwrap();
-            let was_on = inner.engine.is_some();
             if let Some(engine) = inner.engine.take() {
                 engine.stop();
             }
-            (inner.config.clone(), was_on)
+            inner.config.clone()
         };
 
         let out = match (self.searcher)(&self.exe_dir, &cfg, shared::i18n::english(), &self.search_cancel) {
             Ok(out) => out,
-            Err(message) => {
-                let mut inner = self.inner.lock().unwrap();
-                if was_on && inner.want_on && inner.engine.is_none() {
-                    let _ = self.start_engine(&mut inner);
-                }
-                return Response::Error { message };
-            }
+            Err(message) => return Response::Error { message },
         };
 
         if self.search_cancel.load(Ordering::SeqCst) {
-            let mut inner = self.inner.lock().unwrap();
-            if was_on && inner.want_on && inner.engine.is_none() {
-                let _ = self.start_engine(&mut inner);
-            }
             return Response::Error {
                 message: t!("Yöntem araması durduruldu.", "Method search stopped."),
             };
@@ -610,10 +620,6 @@ impl Controller {
         let summary: Vec<String> = out.trials.iter().map(|t| format!("{} {}/{}", t.id, t.opened, t.total)).collect();
         info!("Yöntem araması: yöntemsiz {}/{}, {}", out.baseline, search::TARGETS.len(), summary.join(", "));
         if !out.online && out.baseline == 0 && out.best().is_none() {
-            let mut inner = self.inner.lock().unwrap();
-            if was_on && inner.want_on && inner.engine.is_none() {
-                let _ = self.start_engine(&mut inner);
-            }
             return Response::Error {
                 message: t!("İnternete ulaşılamadı; bağlantını kontrol et.", "Couldn't reach the internet; check your connection."),
             };
@@ -632,9 +638,6 @@ impl Controller {
                 let mut selected = inner.config.clone();
                 selected.method = id.clone();
                 if let Err(e) = store::save_config(&selected) {
-                    if was_on && inner.want_on && inner.engine.is_none() {
-                        let _ = self.start_engine(&mut inner);
-                    }
                     return Response::Error {
                         message: t!("Ayarlar kaydedilemedi: {e}", "Couldn't save the settings: {e}"),
                     };
@@ -644,9 +647,7 @@ impl Controller {
                 let config = inner.config.clone();
                 broadcast(&mut inner, Event::Config { config: Box::new(config) });
             }
-            if was_on && inner.want_on && inner.engine.is_none() {
-                let _ = self.start_engine(&mut inner);
-            } else if best.is_some() {
+            if best.is_some() {
                 let status = inner.status.clone();
                 broadcast(&mut inner, Event::Engine { status });
             }
@@ -872,6 +873,29 @@ mod tests {
         let busy = ctrl.handle(Request::FindMethod, None);
         ctrl.searching.store(false, Ordering::SeqCst);
         assert!(matches!(&busy, Response::Error { .. }), "{busy:?}");
+
+        // 4b. Arama surerken "Baglan": ikinci motor acilmaz, arama bitince baglanilir.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slot: Arc<Mutex<Weak<Controller>>> = Arc::new(Mutex::new(Weak::new()));
+        let (during, _rx) = Controller::with_searcher(
+            dir.clone(),
+            false,
+            Arc::new({
+                let (seen, slot) = (seen.clone(), slot.clone());
+                move |_, _, _, _| {
+                    let ctrl = slot.lock().unwrap().upgrade().unwrap();
+                    assert_eq!(ctrl.handle(Request::Connect, None), Response::Ok);
+                    seen.lock().unwrap().push(ctrl.snapshot().engine.state);
+                    Err("arama yarıda kaldı".into())
+                }
+            }),
+        );
+        *slot.lock().unwrap() = Arc::downgrade(&during);
+        assert!(matches!(during.handle(Request::FindMethod, None), Response::Error { .. }));
+        assert_eq!(*seen.lock().unwrap(), [EngineState::Starting], "arama surerken yalnizca siraya alinir");
+        // Test klasorunde WinDivert yok: baglanma denendi ve hata verdi (Starting'de takilmadi).
+        assert_eq!(during.snapshot().engine.state, EngineState::Error);
+        during.disconnect();
 
         // 5. Baz korumasi: yontemsizden daha az site acan yontem secilmez.
         store::save_config(&AppConfig::default()).unwrap();

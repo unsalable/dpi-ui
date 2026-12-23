@@ -16,7 +16,7 @@ use std::time::Duration;
 use shared::ipc::{self, ClientMessage, Request, Response, ServerMessage};
 use shared::pipeio::PipeHandle;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -31,7 +31,10 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 use crate::controller::Controller;
 use crate::{error, warn};
 
-const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+/// Etkilesimli kullanicilar okur ve yazar (0x12019b = [`shared::pipeio::CLIENT_ACCESS`]), ama
+/// ayni adla yeni bir sunucu ornegi acamaz (0x4, FILE_CREATE_PIPE_INSTANCE yok): yoksa bir
+/// kullanici, bilgisayardaki baska kullanicilarin arayuzune sahte servis olarak yanit verebilirdi.
+const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)";
 const MAX_CLIENTS: usize = 8;
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
@@ -69,11 +72,19 @@ impl PipeServer {
 }
 
 fn create_instance(first: bool) -> HANDLE {
+    create_named(ipc::PIPE_NAME, first)
+}
+
+fn create_named(name: &str, first: bool) -> HANDLE {
     let sddl = wide(PIPE_SDDL);
-    let name = wide(ipc::PIPE_NAME);
+    let name = wide(name);
     unsafe {
         let mut sd = std::ptr::null_mut();
         let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut());
+        if ok == 0 {
+            // Izinler kurulamadiysa varsayilan (daha gevsek) izinlerle acma.
+            return INVALID_HANDLE_VALUE;
+        }
         let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
         let h = CreateNamedPipeW(
             name.as_ptr(),
@@ -83,11 +94,12 @@ fn create_instance(first: bool) -> HANDLE {
             64 * 1024,
             64 * 1024,
             0,
-            if ok != 0 { &sa } else { std::ptr::null() },
+            &sa,
         );
-        if ok != 0 {
-            LocalFree(sd as _);
-        }
+        // LocalFree son hata kodunu degistirebilir; cagiran onu gunluge yazar.
+        let code = GetLastError();
+        LocalFree(sd as _);
+        SetLastError(code);
         h
     }
 }
@@ -209,7 +221,7 @@ fn serve(ctrl: Arc<Controller>, pipe: PipeHandle) {
                     }
                     // Okuyucuyu kilitlememek icin is parcacigi acilamazsa olcumu burada calistirma.
                     let response = Response::Error {
-                        message: "Ölçüm başlatılamadı.".into(),
+                        message: shared::t!("Ölçüm başlatılamadı.", "Couldn't start the test."),
                     };
                     if tx.send(ServerMessage::Reply { id: msg.id, response }).is_err() {
                         break;
@@ -230,4 +242,43 @@ fn serve(ctrl: Arc<Controller>, pipe: PipeHandle) {
     }
     // Aboneligi hemen sil: kuyrugun son gondericisi de dusunce yazici biter.
     ctrl.unsubscribe(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Kullanici baglanip konusabilir ama ayni adla ikinci bir sunucu acamaz.
+    #[test]
+    fn users_can_talk_but_cannot_impersonate_the_service() {
+        let name = format!(r"\\.\pipe\gdpi3-test-{}", std::process::id());
+        let handle = create_named(&name, true);
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        let server = unsafe { PipeHandle::from_raw(handle) };
+        let client = std::thread::spawn({
+            let name = name.clone();
+            move || {
+                let (mut r, mut w) = PipeHandle::connect(&name, 2000).unwrap().split().unwrap();
+                w.write_all(b"selam").unwrap();
+                let mut buf = [0u8; 5];
+                r.read_exact(&mut buf).unwrap();
+                buf
+            }
+        });
+        assert!(wait_for_client(server.raw()));
+        let (mut r, mut w) = server.split().unwrap();
+        let mut buf = [0u8; 5];
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"selam");
+        w.write_all(b"tamam").unwrap();
+        assert_eq!(&client.join().unwrap(), b"tamam");
+
+        // Yonetici olarak calisan testte (CI) Yoneticiler izni gecerlidir; karsilastirma atlanir.
+        if !crate::store::tests::elevated() {
+            let second = create_named(&name, false);
+            assert_eq!(second, INVALID_HANDLE_VALUE, "standart kullanici ikinci sunucu acamamali");
+            assert_eq!(unsafe { GetLastError() }, 5);
+        }
+    }
 }

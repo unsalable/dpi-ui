@@ -114,6 +114,12 @@ fn is_our_env(value: &str) -> bool {
     value.starts_with("http://127.0.0.1:") || value == NO_PROXY
 }
 
+/// Kayitta henuz olmayan ag hizmetleri (bagliyken takilan USB ag karti, yeni paylasim baglantisi).
+/// Onlar da PAC'a yonlenecegi icin onceki ayarlari kaydedilmeli; yoksa kesince geri alinmazlar.
+pub fn unsaved<'a>(services: &'a [String], saved: &[Saved]) -> Vec<&'a String> {
+    services.iter().filter(|s| saved.iter().all(|x| x.service != **s)).collect()
+}
+
 /// Geri yukleme komutlari (networksetup argumanlari).
 pub fn restore_commands(saved: &[Saved]) -> Vec<Vec<String>> {
     saved
@@ -238,16 +244,20 @@ impl Networksetup {
 impl SystemProxy for Networksetup {
     fn enable(&mut self, pac_url: &str, proxy: SocketAddr) -> Result<(), String> {
         let services = Self::services()?;
-        if self.saved.is_none() {
-            let mut state = State::default();
-            for s in &services {
-                let (url, enabled) = parse_autoproxy(&Self::run(&["-getautoproxyurl".into(), s.clone()])?);
-                state.services.push(Saved { service: s.clone(), url, enabled });
-            }
+        let first = self.saved.is_none();
+        let mut state = self.saved.clone().unwrap_or_default();
+        let new: Vec<String> = unsaved(&services, &state.services).into_iter().cloned().collect();
+        for s in &new {
+            let (url, enabled) = parse_autoproxy(&Self::run(&["-getautoproxyurl".into(), s.clone()])?);
+            state.services.push(Saved { service: s.clone(), url, enabled });
+        }
+        if first {
             for (name, _) in env_values(proxy) {
                 let value = Self::launchctl(&["getenv".into(), name.into()]).ok().filter(|v| !v.is_empty());
                 state.env.push(SavedEnv { name: name.into(), value });
             }
+        }
+        if first || !new.is_empty() {
             // Once diske: ayari degistirip cokersek bir sonraki acilis geri alabilsin.
             self.saved = Some(state);
             self.save()?;
@@ -302,6 +312,14 @@ mod tests {
         assert_eq!(cmds[1], ["-setautoproxystate", "Ethernet", "off"]);
         assert_eq!(cmds[2], ["-setautoproxystate", "USB", "off"], "cokmeden kalan kendi ayarimiz");
         assert_eq!(cmds[3], ["-setautoproxystate", "Kapali", "off"]);
+    }
+
+    #[test]
+    fn services_added_while_connected_are_saved_too() {
+        let services = ["Wi-Fi".to_owned(), "USB 10/100/1000 LAN".to_owned()];
+        assert_eq!(unsaved(&services, &[]), [&services[0], &services[1]], "ilk baglanti hepsini kaydeder");
+        let saved = [Saved { service: "Wi-Fi".into(), url: "http://wpad/x.pac".into(), enabled: true }];
+        assert_eq!(unsaved(&services, &saved), [&services[1]], "kayitli hizmetin asil ayari ezilmez");
     }
 
     #[test]
