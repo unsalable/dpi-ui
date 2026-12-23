@@ -145,3 +145,41 @@ fn snapshot_has_no_learning_or_conflicts() {
     assert_eq!(state.engine.state, EngineState::Off);
     assert_eq!(ctrl.handle(Request::ClearLearned, None), Response::Ok);
 }
+
+/// Okul/is yeri agi sifreli DNS'i engelliyor: baglanti acik kalir, ana ekranda uyari cikar; DNS
+/// degisince uyari kalkar.
+#[test]
+fn blocked_encrypted_dns_is_explained_while_connected() {
+    use shared::config::{CustomDns, CustomDnsKind};
+    let (ctrl, _, _) = setup("dns-engelli");
+    // Dinleyeni olmayan port. Aile filtresinin adi: yedek sunucu (gercek ag) denenmez.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut cfg = ctrl.config();
+    cfg.dns.custom.push(CustomDns {
+        id: "custom:engelli".into(),
+        name: "Engelli".into(),
+        kind: CustomDnsKind::Doh,
+        doh_url: format!("https://family.cloudflare-dns.com:{port}/dns-query"),
+        bootstrap: "127.0.0.1".into(),
+        ..CustomDns::default()
+    });
+    cfg.dns.provider = "custom:engelli".into();
+    ctrl.set_config(cfg).unwrap();
+    ctrl.connect().unwrap();
+    assert_eq!(ctrl.status().message, None);
+
+    let mut c = TcpStream::connect(ctrl.proxy_addr().unwrap()).unwrap();
+    c.write_all(b"CONNECT yok.invalid:443 HTTP/1.1\r\n\r\n").unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 502"), "{out}");
+    let status = ctrl.status();
+    assert_eq!(status.state, EngineState::On);
+    assert!(status.message.as_deref().is_some_and(|m| m.contains("sistem DNS'i")), "{:?}", status.message);
+
+    let mut cfg = ctrl.config();
+    cfg.dns.mode = DnsMode::Off;
+    ctrl.set_config(cfg).unwrap();
+    assert_eq!(ctrl.status().message, None);
+    ctrl.disconnect();
+}

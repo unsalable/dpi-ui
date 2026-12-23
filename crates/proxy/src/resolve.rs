@@ -34,6 +34,7 @@ mod doh {
 
     use dnsclient::cache::{Cache, NEGATIVE_TTL};
     use dnsclient::doh::DohClient;
+    use dnsclient::failover::Failover;
     use dnsclient::message;
 
     use super::{Resolve, SystemResolver};
@@ -43,7 +44,7 @@ mod doh {
     const AAAA: u16 = 28;
 
     pub struct DohResolver {
-        client: DohClient,
+        servers: Failover,
         cache: Mutex<Cache>,
         fallback_to_system: bool,
     }
@@ -51,11 +52,12 @@ mod doh {
     impl DohResolver {
         /// `url`: `https://...` (DoH) ya da `tls://...` (DoT); `bootstrap`: sunucunun IP'leri.
         pub fn new(url: &str, bootstrap: &[IpAddr], fallback_to_system: bool) -> Result<Self, String> {
-            Ok(Self { client: DohClient::new(url, bootstrap)?, cache: Mutex::new(Cache::new(CACHE_ENTRIES)), fallback_to_system })
+            Ok(Self::with_servers(Failover::new(vec![Box::new(DohClient::new(url, bootstrap)?)], None), fallback_to_system))
         }
 
-        pub fn host(&self) -> &str {
-            self.client.host()
+        /// Yedekli sunucular ve saglik bildirimi.
+        pub fn with_servers(servers: Failover, fallback_to_system: bool) -> Self {
+            Self { servers, cache: Mutex::new(Cache::new(CACHE_ENTRIES)), fallback_to_system }
         }
 
         fn lookup(&self, name: &str, qtype: u16) -> Result<Vec<IpAddr>, String> {
@@ -63,7 +65,7 @@ mod doh {
             if let Some(resp) = self.cache.lock().unwrap().get(name, qtype, 1, now) {
                 return Ok(message::answer_addrs(&resp));
             }
-            let resp = self.client.resolve(&message::build_query(name, qtype))?;
+            let resp = self.servers.resolve(&message::build_query(name, qtype)).map_err(|e| e.message)?;
             let ttl = match message::rcode(&resp) {
                 Some(0) => message::min_answer_ttl(&resp).unwrap_or(NEGATIVE_TTL),
                 Some(3) => NEGATIVE_TTL,

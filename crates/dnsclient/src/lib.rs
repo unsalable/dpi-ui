@@ -3,5 +3,6 @@
 
 pub mod cache;
 pub mod doh;
+pub mod failover;
 pub mod message;
 pub mod ping;
