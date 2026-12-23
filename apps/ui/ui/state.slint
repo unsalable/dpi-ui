@@ -67,6 +67,8 @@ export global AppState {
     // ---------------------------------------------------------------- dns
     /// 0 = kapali, 1 = sifreli, 2 = yonlendirme
     in-out property <int> dns-mode: 1;
+    /// Yonlendirmede sorgular standart porttan (53) gidiyor: ag gorup engelleyebilir.
+    in-out property <bool> dns-standard-port;
     in-out property <[Choice]> dns-providers;
     in-out property <int> dns-index;
     in-out property <[HostItem]> custom-dns;

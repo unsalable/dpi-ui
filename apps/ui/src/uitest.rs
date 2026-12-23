@@ -785,6 +785,16 @@ mod gallery {
         h.app.set_sub(2);
         h.advance(4000);
         h.shot("state-dns-top");
+        crate::window::config_for_test(&h.app, |c| {
+            c.dns.mode = shared::config::DnsMode::Redirect;
+            c.dns.provider = "cloudflare".into();
+        });
+        h.advance(400);
+        assert!(h.state().get_dns_standard_port());
+        h.shot("state-dns-redirect-plain");
+        crate::window::config_for_test(&h.app, |_| {});
+        h.advance(400);
+        assert!(!h.state().get_dns_standard_port());
         h.scroll(200.0, 400.0, -560.0);
         h.shot("state-dns-bench");
         h.scroll(200.0, 400.0, -700.0);

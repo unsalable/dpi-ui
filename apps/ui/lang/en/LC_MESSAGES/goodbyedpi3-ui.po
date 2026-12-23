@@ -99,6 +99,9 @@ msgstr "The system DNS is used."
 msgid "Sorgular şifreli gider; sağlayıcın göremez."
 msgstr "Queries are encrypted; your provider can't see them."
 
+msgid "Sorgular şifresiz ve standart porttan gider; ağın bazı siteleri engelleyebilir. Şifreli daha güvenilirdir."
+msgstr "Queries are sent unencrypted on the standard port, so your network can block some sites. Encrypted is more reliable."
+
 msgid "Sorgular sunucunun farklı bir portuna yönlendirilir."
 msgstr "Queries are redirected to a different port on the server."
 

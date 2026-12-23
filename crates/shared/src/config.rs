@@ -394,6 +394,26 @@ impl AppConfig {
         self.resolve_dns_opt().unwrap_or(ActiveDns::Off)
     }
 
+    /// DNS kipini degistirir ve saglayiciyi kipe uydurur. Yonlendirmenin anlami sorgulari 53
+    /// disindaki bir porttan gecirmektir: ag 53'teki sifresiz sorgulari ada bakarak dusurebiliyor.
+    /// Hazir saglayici 53'ten yanit veriyorsa (or. Cloudflare) baska port sunan Yandex secilir.
+    pub fn switch_dns_mode(&mut self, mode: DnsMode) {
+        let entering = mode == DnsMode::Redirect && self.dns.mode != DnsMode::Redirect;
+        self.dns.mode = mode;
+        let preset = dns::preset(&self.dns.provider).is_some();
+        if self.validate().is_err() || (entering && preset && self.dns_on_standard_port()) {
+            self.dns.provider = if mode == DnsMode::Redirect { "yandex".into() } else { "cloudflare".into() };
+        }
+    }
+
+    /// Sorgular sifresiz ve standart porttan (53) mi gidiyor? Ag onlari gorup engelleyebilir.
+    pub fn dns_on_standard_port(&self) -> bool {
+        match self.active_dns() {
+            ActiveDns::Redirect { v4, v6, .. } => v4.map(|(_, p)| p).or(v6.map(|(_, p)| p)) == Some(53),
+            _ => false,
+        }
+    }
+
     /// Motor kapsamini kurar (ogrenilenler cagiran tarafca eklenir).
     pub fn build_scope(&self, learned: impl IntoIterator<Item = String>) -> engine::Scope {
         let cats: Vec<&str> = self.scope.categories.iter().map(String::as_str).collect();
@@ -544,6 +564,29 @@ mod tests {
         assert!(c.validate().is_err());
         assert_eq!(c.active_dns(), ActiveDns::Off);
         assert_eq!(c.sanitized().dns.provider, "yandex");
+    }
+
+    /// "Sifreli" + Cloudflare'dan yonlendirmeye gecince sorgular 53'te kalmasin.
+    #[test]
+    fn switching_to_redirect_leaves_the_standard_port() {
+        let mut c = AppConfig::default();
+        assert_eq!(c.dns.provider, "cloudflare");
+        assert!(!c.dns_on_standard_port(), "sifreli DNS");
+        c.switch_dns_mode(DnsMode::Redirect);
+        assert_eq!((c.dns.provider.as_str(), c.dns_on_standard_port()), ("yandex", false));
+
+        // Kullanici yonlendirmedeyken Cloudflare'i kendisi secerse secimi korunur, ekran uyarir.
+        c.dns.provider = "cloudflare".into();
+        c.switch_dns_mode(DnsMode::Redirect);
+        assert_eq!((c.dns.provider.as_str(), c.dns_on_standard_port()), ("cloudflare", true));
+
+        // Baska port sunan saglayici ve kipler arasi gecis.
+        c.switch_dns_mode(DnsMode::Encrypted);
+        c.dns.provider = "opendns".into();
+        c.switch_dns_mode(DnsMode::Redirect);
+        assert_eq!((c.dns.provider.as_str(), c.dns_on_standard_port()), ("opendns", false));
+        c.switch_dns_mode(DnsMode::Off);
+        assert!(!c.dns_on_standard_port());
     }
 
     #[test]
