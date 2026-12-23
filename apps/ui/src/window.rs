@@ -499,6 +499,7 @@ impl Ctx {
             DnsMode::Encrypted => 1,
             DnsMode::Redirect => 2,
         });
+        st.set_dns_standard_port(cfg.dns_on_standard_port());
         let mut dns_ids = Vec::new();
         let mut providers = Vec::new();
         for p in shared::dns::PRESETS {
@@ -1515,15 +1516,11 @@ fn bind_callbacks(app: &AppWindow) {
     st.on_set_dns_mode(|i| {
         with_ctx(|c| {
             c.edit(move |cfg| {
-                cfg.dns.mode = match i {
+                cfg.switch_dns_mode(match i {
                     0 => DnsMode::Off,
                     2 => DnsMode::Redirect,
                     _ => DnsMode::Encrypted,
-                };
-                // Saglayici bu modu desteklemiyorsa uygun bir varsayilana gec.
-                if cfg.validate().is_err() {
-                    cfg.dns.provider = if cfg.dns.mode == DnsMode::Redirect { "yandex".into() } else { "cloudflare".into() };
-                }
+                });
             })
         })
     });

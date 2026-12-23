@@ -544,6 +544,8 @@ export component DnsPage inherits SubPage {
                     ? @tr("Sistem DNS'i kullanılır.")
                     : AppState.dns-mode == 1
                     ? @tr("Sorgular şifreli gider; sağlayıcın göremez.")
+                    : AppState.dns-standard-port
+                    ? @tr("Sorgular şifresiz ve standart porttan gider; ağın bazı siteleri engelleyebilir. Şifreli daha güvenilirdir.")
                     : @tr("Sorgular sunucunun farklı bir portuna yönlendirilir.");
                 color: Theme.secondary;
                 font-size: Type.footnote;
