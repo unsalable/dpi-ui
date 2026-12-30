@@ -740,7 +740,7 @@ pub fn show_at(pt: POINT, view: &View, dark: bool, on_action: fn(Action)) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
-        let class = wide("GoodbyeDPI3TrayMenu");
+        let class = wide("DpiUiTrayMenu");
         // Sinif imleci bos birakilirsa Windows menunun ustunde bekleme imlecini gosterir.
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),

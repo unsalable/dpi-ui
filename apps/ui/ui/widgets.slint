@@ -107,11 +107,14 @@ export component Group inherits VerticalLayout {
         }
     }
 
-    if root.footer != "": HorizontalLayout {
+    // Kosullu (`if`) olsaydi sarilan satirlarin yuksekligi sayfanin boyuna katilmaz, ustteki
+    // satirlar sikisirdi; bu yuzden hep durur, metin yoksa yer kaplamaz.
+    HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
-        padding-top: 7px;
+        padding-top: root.footer != "" ? 7px : 0px;
         Text {
+            height: root.footer != "" ? self.preferred-height : 0px;
             text: root.footer;
             color: root.footer-error ? Theme.red : Theme.secondary;
             font-size: Type.footnote;
@@ -278,13 +281,11 @@ export component CheckRow inherits RowBase {
     in property <string> subtitle;
     /// Basligin sagindaki kisa bilgi (orn. "Onerilen", sunucu adresi).
     in property <string> badge;
-    /// false iken alt satir yumusakca kapanir (yalnizca secili satirin aciklamasi icin).
-    in property <bool> subtitle-shown: true;
     in property <bool> selected;
     pad-v: 10px;
     accessible-role: list-item;
     accessible-label: root.title;
-    accessible-description: root.subtitle-shown ? root.subtitle : "";
+    accessible-description: root.subtitle;
     accessible-item-selected: root.selected;
 
     VerticalLayout {
@@ -309,18 +310,15 @@ export component CheckRow inherits RowBase {
         }
 
         if root.subtitle != "": Rectangle {
-            clip: true;
-            height: root.subtitle-shown ? sub.preferred-height + 2px : 0px;
-            animate height { duration: 280ms * Motion.scale; easing: Curves.out; }
+            height: sub.preferred-height + 2px;
             sub := Text {
                 y: 2px;
                 width: parent.width;
                 height: self.preferred-height;
                 text: root.subtitle;
-                color: Theme.secondary.with-alpha(root.subtitle-shown ? 1 : 0);
+                color: Theme.secondary;
                 font-size: Type.footnote;
                 wrap: word-wrap;
-                animate color { duration: 220ms * Motion.scale; }
             }
         }
     }
@@ -653,8 +651,12 @@ export component Toast inherits Rectangle {
     /// Ekranin alt kenari; hap bunun 20 px ustunde durur, gizliyken asagida bekler.
     in property <length> bottom;
     height: content.preferred-height;
-    y: root.shown ? root.bottom - self.height - 20px : root.bottom + 8px;
-    animate y { duration: 480ms * Motion.scale; easing: root.shown ? Curves.spring : ease-in; }
+    /// 0 = ekranin altinda gizli, 1 = yerinde. Konum dogrudan canlandirilsaydi pencere boyu degisince
+    /// (telefonda ilk acilis) gizli hap eski alt kenardan asagi dusuyordu.
+    property <float> lift: root.shown ? 1 : 0;
+    animate lift { duration: 480ms * Motion.scale; easing: root.shown ? Curves.spring : ease-in; }
+    y: root.bottom + 8px - root.lift * (self.height + 28px);
+    visible: root.lift > 0;
     border-radius: min(self.height / 2, 20px);
     background: Theme.elevated;
     border-width: 1px;

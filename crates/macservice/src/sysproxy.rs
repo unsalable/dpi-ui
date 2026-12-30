@@ -22,6 +22,8 @@ pub trait SystemProxy: Send {
     fn enable(&mut self, pac_url: &str, proxy: SocketAddr) -> Result<(), String>;
     /// Onceki ayari geri yukler. Etkin degilse bir sey yapmaz.
     fn disable(&mut self) -> Result<(), String>;
+    /// Neyin acik oldugu (Android'in kalici bildirimi). `enable`dan once de cagrilir.
+    fn announce(&mut self, _title: &str, _detail: &str) {}
 }
 
 /// Sistem ayarina dokunmaz (testler ve Mac disi).

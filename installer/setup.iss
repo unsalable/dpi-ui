@@ -13,11 +13,15 @@
 ; /UPDATE=window|tray: 3.0.3 ve oncesinin arayuzden UAC ile baslattigi eski yol.
 
 #define AppName "DPI UI"
-#define AppVersion "3.1.8"
+#define AppVersion "3.1.9"
 #define AppPublisher "DPI UI"
-#define AppExe "GoodbyeDPI3.exe"
-#define ServiceExe "GoodbyeDPI3-Service.exe"
+#define AppExe "DPI-UI.exe"
+#define ServiceExe "DPI-UI-Service.exe"
+; Hizmetin kimligi (ekranda "DPI UI Motoru"): eski surumler de bu adla durdurup guncelledigi icin degismez.
 #define ServiceName "GoodbyeDPI3"
+; 3.1.8 ve oncesinin exe adlari.
+#define LegacyAppExe "GoodbyeDPI3.exe"
+#define LegacyServiceExe "GoodbyeDPI3-Service.exe"
 #define SourceDir "..\build\app"
 #define V1AppId "{9DCDD6ED-2D8D-4EEE-A4A4-13F6B37614AE}_is1"
 
@@ -116,6 +120,8 @@ Filename: "{app}\{#ServiceExe}"; Parameters: "--uninstall"; Flags: runhidden wai
 [UninstallDelete]
 ; Ayarlar (%ProgramData%\GoodbyeDPI3) bilerek birakilir; yeniden kurulumda geri gelir.
 Type: filesandordirs; Name: "{app}\licenses"
+Type: files; Name: "{app}\{#LegacyAppExe}"
+Type: files; Name: "{app}\{#LegacyServiceExe}"
 
 [Code]
 var
@@ -138,6 +144,43 @@ begin
   Result := CompareText(ExpandConstant('{param:UPDATE|}'), Kind) = 0;
 end;
 
+function CreateHardLink(lpFileName, lpExistingFileName: String; lpSecurityAttributes: Cardinal): Boolean;
+  external 'CreateHardLinkW@kernel32.dll stdcall';
+
+// Acik pencereyi ve tepsiyi kapatir. Once duzgun kapat (tepsi simgesi temizlenir). Beklenmez:
+// --quit bilmeyen eski bir surum normal acilirsa kurulum takilmasin; kalan zorla kapatilir.
+procedure CloseUi(Exe: String);
+var
+  Code: Integer;
+begin
+  if FileExists(ExpandConstant('{app}\') + Exe) then
+  begin
+    Exec(ExpandConstant('{app}\') + Exe, '--quit', '', SW_HIDE, ewNoWait, Code);
+    Sleep(500);
+  end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + Exe, '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// 3.1.8 ve oncesinden gecis (exe'lerin adi degisti). Eski hizmet exe'si ancak hizmet yeni exe'ye
+// gectiyse silinir: gecemediyse eskisi calismaya devam edebilsin. Eski arayuz adi yeni exe'ye
+// baglanir (diskte yer tutmaz); acilinca yeni adla baslar: eski oturum acilisi kaydi ve
+// sabitlenmis kisayollar calismaya devam eder.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  OldUi, NewUi, ImagePath: String;
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  if RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\{#ServiceName}', 'ImagePath', ImagePath)
+    and (Pos(Lowercase('\{#ServiceExe}'), Lowercase(ImagePath)) > 0) then
+    DeleteFile(ExpandConstant('{app}\{#LegacyServiceExe}'));
+  OldUi := ExpandConstant('{app}\{#LegacyAppExe}');
+  NewUi := ExpandConstant('{app}\{#AppExe}');
+  if FileExists(OldUi) and FileExists(NewUi) and DeleteFile(OldUi) then
+    if not CreateHardLink(OldUi, NewUi, 0) then
+      CopyFile(NewUi, OldUi, False);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
@@ -147,14 +190,10 @@ begin
   // Guncelleme: dosyalar kilitli olmasin diye once hizmet ve arayuz kapatilir.
   Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, Code);
   StoppedService := True;
-  // Once duzgun kapat (tepsi simgesi temizlenir). Beklenmez: --quit bilmeyen eski bir surum
-  // normal acilirsa kurulum takilmasin; kalan her sey asagida zorla kapatilir.
   if FileExists(ExpandConstant('{app}\{#AppExe}')) then
-  begin
-    Exec(ExpandConstant('{app}\{#AppExe}'), '--quit', '', SW_HIDE, ewNoWait, Code);
-    Sleep(500);
-  end;
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    CloseUi('{#AppExe}')
+  else
+    CloseUi('{#LegacyAppExe}');
 
   Uninst := V1UninstallString();
   if (Uninst <> '') and (not WizardSilent) then

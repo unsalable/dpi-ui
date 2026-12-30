@@ -127,12 +127,27 @@ pub fn stop_vpn() {
     call(|env, c| env.call_static_method(c, jni_str!("stopVpn"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
-/// Bagliyken bildirimdeki metin (yontem degisince).
+/// Acikken bildirimdeki metin (reklam engelleyici, yontem ya da DNS degisince).
 pub fn update_notification(title: &str, text: &str) {
     call(|env, c| {
         let (t, x) = (env.new_string(title)?, env.new_string(text)?);
         env.call_static_method(c, jni_str!("updateNotification"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"), &[JValue::Object(&t), JValue::Object(&x)])
             .map(|_| ())
+    });
+}
+
+/// Zararli listesindeki bir site engellendi: bildirim ("Yine de ac" dugmesiyle).
+pub fn warn_threat(host: &str) {
+    let (title, open) = (shared::t!("Tehlikeli site engellendi", "Dangerous site blocked"), shared::t!("Yine de aç", "Open anyway"));
+    call(|env, c| {
+        let (h, t, o) = (env.new_string(host)?, env.new_string(&title)?, env.new_string(&open)?);
+        env.call_static_method(
+            c,
+            jni_str!("warnThreat"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
+            &[JValue::Object(&h), JValue::Object(&t), JValue::Object(&o)],
+        )
+        .map(|_| ())
     });
 }
 
@@ -146,6 +161,16 @@ pub fn animations_enabled() -> bool {
 
 pub fn set_dark_theme(dark: bool) {
     call(|env, c| env.call_static_method(c, jni_str!("setDarkTheme"), jni_sig!("(Z)V"), &[JValue::Bool(dark)]).map(|_| ()));
+}
+
+/// Arayuz ilk karesini cizdi: Android acilis logosunu kaldirabilir.
+pub fn first_frame() {
+    call(|env, c| env.call_static_method(c, jni_str!("firstFrame"), jni_sig!("()V"), &[]).map(|_| ()));
+}
+
+/// 0 sistem, 1 koyu, 2 acik.
+pub fn set_theme_mode(theme: u8) {
+    call(|env, c| env.call_static_method(c, jni_str!("setThemeMode"), jni_sig!("(I)V"), &[JValue::Int(theme.into())]).map(|_| ()));
 }
 
 pub fn open_url(url: &str) {
@@ -216,25 +241,49 @@ pub extern "system" fn Java_io_github_unsalable_dpiui_Native_connect<'local>(_en
             stop_vpn();
             return;
         };
-        // Motor baslarken ayara gore zaten baglanmis olabilir.
-        if ctrl.status().state == shared::ipc::EngineState::On {
-            return;
-        }
-        if only_if_auto && !ctrl.config().auto_connect {
-            // Hizmet bildirimle acildi; baglanilmayacaksa kapansin.
+        // Motor baslarken ayara gore zaten baglanmis olabilir; o zaman bir sey degismez.
+        if !ctrl.resume(!only_if_auto) {
+            // Hizmet bildirimle acildi; acilacak bir sey yoksa kapansin.
             stop_vpn();
-            return;
         }
-        let _ = ctrl.connect();
     });
 }
 
+/// Oldurulen surec geri geldi: son hal surer (KeepAlive).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_unsalable_dpiui_Native_restore<'local>(_env: EnvUnowned<'local>, _class: JClass<'local>) {
+    in_background("geri-gel", || {
+        if !crate::engine_host::ensure().is_some_and(|ctrl| ctrl.restore()) {
+            stop_vpn();
+        }
+    });
+}
+
+/// Tehlikeli site bildirimindeki "Yine de ac".
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_unsalable_dpiui_Native_allowHost<'local>(mut env: EnvUnowned<'local>, _class: JClass<'local>, host: JString<'local>) {
+    let host = env.with_env(|env| -> jni::errors::Result<String> { Ok(string(env, &host)) }).resolve::<jni::errors::LogErrorAndDefault>();
+    if let Some(ctrl) = crate::engine_host::running() {
+        ctrl.allow_for_now(&host);
+    }
+}
+
+/// Hizli ayar: yalnizca engel asma kapanir, reklam engelleyici surer.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_unsalable_dpiui_Native_disconnect<'local>(_env: EnvUnowned<'local>, _class: JClass<'local>) {
     in_background("kes", || {
         if let Some(ctrl) = crate::engine_host::running() {
             ctrl.disconnect();
         }
+    });
+}
+
+/// Bildirimdeki "Kapat": calisan her sey kapanir.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_unsalable_dpiui_Native_stopAll<'local>(_env: EnvUnowned<'local>, _class: JClass<'local>) {
+    in_background("kapat", || match crate::engine_host::running() {
+        Some(ctrl) => ctrl.stop_all(true),
+        None => stop_vpn(),
     });
 }
 
@@ -309,7 +358,7 @@ pub extern "system" fn Java_io_github_unsalable_dpiui_Native_onVpnRevoked<'local
     in_background("vpn-geri-alindi", || {
         if let Some(ctrl) = crate::engine_host::running() {
             macservice::warn!("VPN sistem tarafından kapatıldı.");
-            ctrl.disconnect();
+            ctrl.stop_all(false);
         }
     });
 }

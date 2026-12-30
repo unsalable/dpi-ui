@@ -1,11 +1,11 @@
 [package]
-name = "goodbyedpi3-service"
+name = "dpi-ui-service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "GoodbyeDPI3-Service"
+name = "DPI-UI-Service"
 path = "src/main.rs"
 
 [dependencies]
@@ -40,3 +40,6 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 dnsclient = { path = "../../crates/dnsclient", features = ["test-helpers"] }
+
+[build-dependencies]
+winresource = "0.1.34"

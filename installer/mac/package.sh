@@ -17,12 +17,12 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
 
 for t in aarch64-apple-darwin x86_64-apple-darwin; do
     rustup target add "$t" >/dev/null
-    cargo build --release -p goodbyedpi3-ui --target "$t"
+    cargo build --release -p dpi-ui --target "$t"
 done
 
 rm -rf "$out" && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create -output "$app/Contents/MacOS/DPI UI" \
-    target/aarch64-apple-darwin/release/GoodbyeDPI3 target/x86_64-apple-darwin/release/GoodbyeDPI3
+    target/aarch64-apple-darwin/release/DPI-UI target/x86_64-apple-darwin/release/DPI-UI
 sed "s/@VERSION@/$version/g" installer/mac/Info.plist >"$app/Contents/Info.plist"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 

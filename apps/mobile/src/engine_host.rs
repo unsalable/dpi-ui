@@ -18,6 +18,7 @@ fn init() -> (Option<Arc<Controller>>, bool) {
     let service = SERVICE.get_or_init(|| {
         fresh = true;
         let _ = macservice::apk::INSTALLER.set(crate::bridge::install_apk);
+        let _ = macservice::adblock::THREAT.set(crate::bridge::warn_threat);
         match macservice::start_with(|_| Box::new(crate::vpn::AndroidVpn::default()), false) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -34,13 +35,14 @@ pub fn ensure() -> Option<Arc<Controller>> {
     init().0
 }
 
-/// Uygulama acilisi: motor bu cagriyla basladiysa "Acilista otomatik baglan" uygulanir. VPN izni
+/// Uygulama acilisi: motor bu cagriyla basladiysa "Acilista otomatik baglan" ve reklam
+/// engelleyicinin son secimi uygulanir. VPN izni
 /// henuz yoksa baglanilmaz (ilk acilista hata gostermesin; izin ilk dokunusta istenir). Etkinlik
 /// yeniden acildiginda (motor zaten calisiyor) kullanicinin kestigi baglanti geri gelmez.
 pub fn start_and_auto_connect() {
     let (Some(ctrl), true) = init() else { return };
-    if ctrl.config().auto_connect && crate::bridge::vpn_permitted() {
-        let _ = ctrl.connect();
+    if crate::bridge::vpn_permitted() {
+        ctrl.resume(false);
     }
 }
 

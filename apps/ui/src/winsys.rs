@@ -2,12 +2,13 @@
 //! kabuk komutlari ve kodla cizilen simgelerden HICON uretimi.
 
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RegCloseKey, RegDeleteValueW,
-    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_START, StartServiceW};
 use windows_sys::Win32::Foundation::CloseHandle;
@@ -181,24 +182,134 @@ pub fn set_autorun(enabled: bool) -> bool {
     }
 }
 
-/// Oturum acilisi kaydi istendigi halde yoksa ya da artik olmayan bir exe'yi gosteriyorsa yeniden
-/// yazar. Kaldirma kaydi siler ama tercih dosyasi kalir; yeniden kurulumda ya da kurulum klasoru
-/// degisince uygulama oturum acilisinda baslamaz olurdu.
+/// Oturum acilisi kaydi istendigi halde yoksa, artik olmayan bir exe'yi ya da bu exe'nin eski
+/// adini gosteriyorsa yeniden yazar. Kaldirma kaydi siler ama tercih dosyasi kalir; yeniden
+/// kurulumda ya da kurulum klasoru degisince uygulama oturum acilisinda baslamaz olurdu.
 pub fn repair_autorun(tray_at_login: bool) {
-    if tray_at_login && !autorun_command().and_then(|c| run_command_exe(&c)).is_some_and(|exe| exe.exists()) {
+    let registered = autorun_command().and_then(|c| run_command_exe(&c));
+    if tray_at_login && autorun_is_stale(registered.as_deref(), std::env::current_exe().ok().as_deref()) {
         set_autorun(true);
     }
 }
 
+fn autorun_is_stale(registered: Option<&Path>, current: Option<&Path>) -> bool {
+    let Some(registered) = registered else { return true };
+    !registered.exists() || current.is_some_and(|c| c.parent() == registered.parent() && !is_legacy_exe(c) && is_legacy_exe(registered))
+}
+
+fn is_legacy_exe(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(shared::LEGACY_UI_EXE))
+}
+
+/// Bu surec eski adla (`GoodbyeDPI3.exe`) acildiysa yanindaki yeni adli exe.
+pub fn renamed_exe() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let renamed = current.with_file_name(shared::UI_EXE);
+    (is_legacy_exe(&current) && renamed.exists()).then_some(renamed)
+}
+
+/// Saat yanindaki simgelerin ayari (Windows 11): exe yoluna gore tutulur, her simge bir alt anahtar.
+const TRAY_ICONS_KEY: &str = r"Control Panel\NotifyIconSettings";
+
+/// Kullanici simgeyi gorev cubugunda hep gorunur yaptiysa (exe'nin eski adiyla) yeni adla da oyle
+/// kalir; yoksa ad degisince simge gizli simgelerin arasina duserdi. Yeni simgenin kaydini Windows
+/// Gezgini biraz sonra olusturur, bu yuzden arka planda birkac kez bakilir.
+pub fn keep_tray_icon_pinned() {
+    if std::env::var_os("GDPI3_TEST").is_some() || std::env::var_os("GDPI3_INSTANCE").is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("tepsi-simgesi".into()).stack_size(128 * 1024).spawn(|| {
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let icons = tray_icon_settings();
+            if !icons.iter().any(|i| i.promoted == Some(1) && is_legacy_exe(Path::new(&i.exe))) {
+                return;
+            }
+            if let Some(key) = icon_to_pin(&icons) {
+                set_hkcu_dword(&format!("{TRAY_ICONS_KEY}\\{key}"), "IsPromoted", 1);
+                return;
+            }
+        }
+    });
+}
+
+struct TrayIconSetting {
+    key: String,
+    exe: String,
+    /// Kullanici hic dokunmadiysa yok; 1 = hep gorunur, 0 = gizli.
+    promoted: Option<u32>,
+}
+
+/// Eski adi hep gorunur yapilmis, yeni adi icin henuz secim yapilmamis simgenin anahtari.
+fn icon_to_pin(icons: &[TrayIconSetting]) -> Option<&str> {
+    icons
+        .iter()
+        .find(|new| {
+            let exe = Path::new(&new.exe);
+            new.promoted.is_none()
+                && exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(shared::UI_EXE))
+                && icons.iter().any(|old| old.promoted == Some(1) && is_legacy_exe(Path::new(&old.exe)) && Path::new(&old.exe).parent() == exe.parent())
+        })
+        .map(|i| i.key.as_str())
+}
+
+fn tray_icon_settings() -> Vec<TrayIconSetting> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(TRAY_ICONS_KEY).as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return out; // Windows 10: bu ayar yok.
+        }
+        for i in 0.. {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(key, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            let name = String::from_utf16_lossy(&name[..len as usize]);
+            let path = format!("{TRAY_ICONS_KEY}\\{name}");
+            if let Some(exe) = hkcu_string(&path, "ExecutablePath") {
+                out.push(TrayIconSetting { key: name, exe, promoted: hkcu_dword(&path, "IsPromoted") });
+            }
+        }
+        RegCloseKey(key);
+    }
+    out
+}
+
+fn hkcu_dword(key: &str, name: &str) -> Option<u32> {
+    let (mut value, mut size) = (0u32, 4u32);
+    let rc = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut value as *mut _ as *mut c_void, &mut size)
+    };
+    (rc == 0).then_some(value)
+}
+
+fn set_hkcu_dword(key: &str, name: &str, value: u32) -> bool {
+    unsafe {
+        let mut h: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(key).as_ptr(), 0, KEY_SET_VALUE, &mut h) != 0 {
+            return false;
+        }
+        let ok = RegSetValueExW(h, wide(name).as_ptr(), 0, REG_DWORD, &value as *const u32 as *const u8, 4) == 0;
+        RegCloseKey(h);
+        ok
+    }
+}
+
 fn autorun_command() -> Option<String> {
+    hkcu_string(RUN_KEY, RUN_VALUE)
+}
+
+fn hkcu_string(key: &str, name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
     let mut buf = vec![0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     let rc = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
-            wide(RUN_VALUE).as_ptr(),
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             buf.as_mut_ptr().cast(),
@@ -212,7 +323,7 @@ fn autorun_command() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
-/// `"C:\...\GoodbyeDPI3.exe" --tray` -> exe yolu.
+/// `"C:\...\DPI-UI.exe" --tray` -> exe yolu.
 fn run_command_exe(cmd: &str) -> Option<std::path::PathBuf> {
     let cmd = cmd.trim();
     let exe = match cmd.strip_prefix('"') {
@@ -289,12 +400,41 @@ pub fn set_window_theme(hwnd: HWND, dark: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    #[test]
+    fn autorun_moves_to_the_new_exe_name() {
+        let dir = std::env::temp_dir().join(format!("dpi-ui-autorun-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join(shared::LEGACY_UI_EXE), dir.join(shared::UI_EXE));
+        for f in [&old, &new] {
+            std::fs::write(f, b"").unwrap();
+        }
+        assert!(autorun_is_stale(None, Some(&new)));
+        assert!(autorun_is_stale(Some(&old), Some(&new)), "eski ad yeni ada gecmeli");
+        assert!(!autorun_is_stale(Some(&new), Some(&new)));
+        // Baska klasordeki (gelistirme) exe kurulu uygulamanin kaydina dokunmaz.
+        assert!(!autorun_is_stale(Some(&old), Some(Path::new(r"C:\baska\DPI-UI.exe"))));
+        std::fs::remove_file(&old).unwrap();
+        assert!(autorun_is_stale(Some(&old), Some(&new)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pinned_tray_icon_stays_pinned_after_rename() {
+        let icon = |key: &str, exe: &str, promoted| TrayIconSetting { key: key.into(), exe: format!(r"{{GUID}}\DPI UI\{exe}"), promoted };
+        let pin = |old, new| icon_to_pin(&[icon("1", "GoodbyeDPI3.exe", old), icon("2", "DPI-UI.exe", new)]).map(str::to_owned);
+        assert_eq!(pin(Some(1), None).as_deref(), Some("2"));
+        assert_eq!(pin(None, None), None);
+        assert_eq!(pin(Some(0), None), None);
+        // Kullanici yeni simge icin secim yaptiysa dokunulmaz.
+        assert_eq!(pin(Some(1), Some(0)), None);
+        assert_eq!(icon_to_pin(&[icon("1", "GoodbyeDPI3.exe", Some(1))]), None);
+    }
 
     #[test]
     fn reads_exe_from_run_command() {
-        let cmd = format!("\"{}\" --tray", r"C:\Program Files\DPI UI\GoodbyeDPI3.exe");
-        assert_eq!(run_command_exe(&cmd), Some(PathBuf::from(r"C:\Program Files\DPI UI\GoodbyeDPI3.exe")));
+        let cmd = format!("\"{}\" --tray", r"C:\Program Files\DPI UI\DPI-UI.exe");
+        assert_eq!(run_command_exe(&cmd), Some(PathBuf::from(r"C:\Program Files\DPI UI\DPI-UI.exe")));
         assert_eq!(run_command_exe(r"C:\x\a.exe --tray"), Some(PathBuf::from(r"C:\x\a.exe")));
         assert_eq!(run_command_exe("\"yarim"), None);
         assert_eq!(run_command_exe(""), None);

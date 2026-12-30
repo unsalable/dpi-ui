@@ -1,7 +1,7 @@
 # Simge durumuna kucultup geri getirince pencere icerigi tam mi? (Windows kucultmede icerigi
 # atar; uygulama geri gelince tamamini yeniden cizmeli. 3.0.2'ye kadar yalnizca degisen yerler
 # ciziliyordu ve pencere bos gorunuyordu.)
-# Ornek: powershell -ExecutionPolicy Bypass -File perf\minimize-test.ps1 -Exe target\release\GoodbyeDPI3.exe
+# Ornek: powershell -ExecutionPolicy Bypass -File perf\minimize-test.ps1 -Exe target\release\DPI-UI.exe
 # Not: dosya bilerek yalnizca ASCII karakter icerir.
 param(
     [Parameter(Mandatory = $true)] [string] $Exe,

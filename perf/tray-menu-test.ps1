@@ -1,6 +1,6 @@
 # Tepsi menusu canli testi: menuyu acar, ekrandan yakalar, uzerine gelme / Esc / Cik dener.
 # Kullanicinin acik uygulamasindan ayri adlarla calisir (GDPI3_INSTANCE); baglanti anahtarina dokunmaz.
-# Ornek: powershell -ExecutionPolicy Bypass -File perf\tray-menu-test.ps1 -Exe target\debug\GoodbyeDPI3.exe -OutDir perf\out
+# Ornek: powershell -ExecutionPolicy Bypass -File perf\tray-menu-test.ps1 -Exe target\debug\DPI-UI.exe -OutDir perf\out
 # Not: dosya bilerek yalnizca ASCII karakter icerir (Windows PowerShell 5.1 BOM'suz UTF-8'i yanlis okur).
 param(
     [Parameter(Mandatory = $true)] [string] $Exe,
@@ -27,7 +27,7 @@ function Check([string] $name, [bool] $ok) {
 }
 function Find-Menu {
     for ($i = 0; $i -lt 30; $i++) {
-        $h = [W32M]::FindWindow("GoodbyeDPI3TrayMenu", [IntPtr]::Zero)
+        $h = [W32M]::FindWindow("DpiUiTrayMenu", [IntPtr]::Zero)
         if ($h -ne [IntPtr]::Zero) { return $h }
         Start-Sleep -Milliseconds 100
     }
@@ -66,7 +66,7 @@ try {
     # Esc menuyu kapatir, tepsi calismaya devam eder.
     [void][W32M]::PostMessage($menu, 0x0100, [IntPtr]27, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 300
-    Check "Esc menuyu kapatti" ([W32M]::FindWindow("GoodbyeDPI3TrayMenu", [IntPtr]::Zero) -eq [IntPtr]::Zero)
+    Check "Esc menuyu kapatti" ([W32M]::FindWindow("DpiUiTrayMenu", [IntPtr]::Zero) -eq [IntPtr]::Zero)
     Check "tepsi calisiyor" (-not $tray.HasExited)
 }
 finally {

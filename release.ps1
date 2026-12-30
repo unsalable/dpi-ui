@@ -5,6 +5,7 @@
 #
 # Kullanim:
 #   powershell -ExecutionPolicy Bypass -File release.ps1 -Version 3.0.0-alpha.2 -Notes "Degisiklikler..."
+#   Surum notlari: docs\surum-notlari\<surum>.md varsa o kullanilir (UTF-8); yoksa -Notes.
 #   -Bump   : surum numarasini dosyalara yazar ve commit eder (once)
 #   -DryRun : GitHub'a hicbir sey gondermez, yalnizca paketi uretir ve imzalar
 #   -Legacy : paketi eski adla (GoodbyeDPI-UI-3-Setup.exe) da yukler ve manifest o adi gosterir;
@@ -80,7 +81,11 @@ git push origin HEAD
 git push origin $tag
 $ghArgs = @("release", "create", $tag, "$out\DPI-UI-Setup.exe", "$out\update.json", "$out\update.json.sig")
 if ($Legacy) { $ghArgs += "$out\GoodbyeDPI-UI-3-Setup.exe" }
-$ghArgs += @("--title", "DPI UI $Version", "--notes", $(if ($Notes) { $Notes } else { "DPI UI $Version" }))
+# Dosyadan verilir: Turkce harfler komut satirindan gecerken bozulabiliyor.
+$notesFile = "docs\surum-notlari\$Version.md"
+$ghArgs += @("--title", "DPI UI $Version")
+if (-not $Notes -and (Test-Path $notesFile)) { $ghArgs += @("--notes-file", $notesFile) }
+else { $ghArgs += @("--notes", $(if ($Notes) { $Notes } else { "DPI UI $Version" })) }
 if ($Version.Contains("-")) { $ghArgs += "--prerelease" }
 & gh @ghArgs
 if ($LASTEXITCODE -ne 0) { throw "GitHub surumu olusturulamadi" }

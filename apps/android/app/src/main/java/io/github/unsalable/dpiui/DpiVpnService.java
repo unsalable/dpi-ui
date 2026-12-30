@@ -20,12 +20,17 @@ public class DpiVpnService extends VpnService {
     static final String ACTION_START = "io.github.unsalable.dpiui.START";
     static final String ACTION_STOP = "io.github.unsalable.dpiui.STOP";
     static final String ACTION_BOOT = "io.github.unsalable.dpiui.BOOT";
+    static final String ACTION_RESTORE = "io.github.unsalable.dpiui.RESTORE";
+    static final String ACTION_ALLOW = "io.github.unsalable.dpiui.ALLOW";
+    static final String EXTRA_HOST = "host";
     static final String EXTRA_TITLE = "title";
     static final String EXTRA_TEXT = "text";
     static final String EXTRA_STOP = "stop";
 
     private static final String CHANNEL = "status";
     private static final int NOTIFICATION = 1;
+    private static final String WARNINGS = "warnings";
+    private static final int WARNING = 3;
     /** VPN icindeki adresler; DNS sorgulari sanal DNS'e (Rust) gider. */
     private static final String ADDRESS_V4 = "10.111.222.1";
     private static final String DNS_V4 = "10.111.222.2";
@@ -38,6 +43,7 @@ public class DpiVpnService extends VpnService {
     private String title;
     private String text = "DPI UI";
     private String stopLabel;
+    private boolean foreground;
 
     @Override
     public void onCreate() {
@@ -60,8 +66,20 @@ public class DpiVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            // Bildirimdeki "Baglantiyi kes": motor kesince hizmeti de durdurur.
-            Native.disconnect();
+            // Bildirimdeki "Kapat": motor kapaninca hizmeti de durdurur.
+            Native.stopAll();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_ALLOW.equals(action)) {
+            // Tehlikeli site bildirimindeki "Yine de ac".
+            Native.allowHost(intent.getStringExtra(EXTRA_HOST));
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.cancel(WARNING);
+            }
+            if (!foreground) {
+                stopSelf(startId);
+            }
             return START_NOT_STICKY;
         }
         if (intent != null && intent.hasExtra(EXTRA_TITLE)) {
@@ -72,9 +90,13 @@ public class DpiVpnService extends VpnService {
         goForeground();
         if (ACTION_START.equals(action)) {
             establish();
+        } else if (ACTION_RESTORE.equals(action)) {
+            // Oldurulen surec geri geldi (KeepAlive).
+            Native.restore();
         } else {
             // Sistem baslatti (her zaman acik VPN) ya da telefon acildi: baglanmayi motor yapar;
-            // arayuzu bu hizmete ACTION_START ile yeniden ister.
+            // arayuzu bu hizmete ACTION_START ile yeniden ister. Telefon acilisinda yalnizca kayitli
+            // secimler acilir.
             Native.connect(ACTION_BOOT.equals(action));
         }
         return START_NOT_STICKY;
@@ -112,6 +134,7 @@ public class DpiVpnService extends VpnService {
             shutdown();
             return;
         }
+        KeepAlive.start(this);
         Native.onTunReady(tun.detachFd());
     }
 
@@ -123,6 +146,8 @@ public class DpiVpnService extends VpnService {
     }
 
     void shutdown() {
+        KeepAlive.stop(this);
+        foreground = false;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
@@ -140,7 +165,26 @@ public class DpiVpnService extends VpnService {
         }
     }
 
+    void warnThreat(String host, String warning, String open) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) {
+            return;
+        }
+        nm.createNotificationChannel(new NotificationChannel(WARNINGS, getString(R.string.warnings_channel), NotificationManager.IMPORTANCE_HIGH));
+        Intent allow = new Intent(this, DpiVpnService.class).setAction(ACTION_ALLOW).putExtra(EXTRA_HOST, host);
+        PendingIntent allowIntent = PendingIntent.getService(this, 2, allow, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        nm.notify(WARNING, new Notification.Builder(this, WARNINGS)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle(warning)
+                .setContentText(host)
+                .setContentIntent(openApp())
+                .addAction(new Notification.Action.Builder(null, open, allowIntent).build())
+                .setAutoCancel(true)
+                .build());
+    }
+
     private void goForeground() {
+        foreground = true;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             NotificationChannel channel = new NotificationChannel(CHANNEL, getString(R.string.channel), NotificationManager.IMPORTANCE_LOW);

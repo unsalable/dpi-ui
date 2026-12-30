@@ -3,7 +3,7 @@
 # adim GDPI3_REAPPLY_MS ile taklit edilir. Pencere ekrandan yakalanir, bos kalmasi gereken
 # yerlerin uygulama renginde oldugu olculur. Goruntu PrintWindow ile alinir: ustteki baska
 # pencereler (gorev degistirici vb.) olcumu bozmaz, pencere one zorlanmaz.
-# Ornek: powershell -ExecutionPolicy Bypass -File perf\repaint-test.ps1 -Exe target\release\GoodbyeDPI3.exe
+# Ornek: powershell -ExecutionPolicy Bypass -File perf\repaint-test.ps1 -Exe target\release\DPI-UI.exe
 # Not: dosya bilerek yalnizca ASCII karakter icerir.
 param(
     [Parameter(Mandatory = $true)] [string] $Exe,

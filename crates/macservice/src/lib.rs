@@ -5,6 +5,7 @@
 //! Android surumu de ayni hizmeti uygulamanin icinde calistirir; farki trafigi proxy'ye getiren
 //! katman: sistem proxy ayari yerine VPN (`start_with` ile uygulama verir).
 
+pub mod adblock;
 pub mod apk;
 pub mod bench;
 pub mod controller;
@@ -18,6 +19,7 @@ pub mod server;
 pub mod store;
 pub mod sysproxy;
 pub mod updates;
+pub mod webguard;
 
 use std::path::PathBuf;
 use std::sync::Arc;

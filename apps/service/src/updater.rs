@@ -586,7 +586,7 @@ mod tests {
 
 #[cfg(test)]
 mod feed_tests {
-    /// Ag gerektirir: `cargo test -p goodbyedpi3-service feed -- --ignored`.
+    /// Ag gerektirir: `cargo test -p dpi-ui-service feed -- --ignored`.
     #[test]
     #[ignore]
     fn feed_finds_signed_release() {

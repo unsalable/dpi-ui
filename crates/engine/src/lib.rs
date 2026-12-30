@@ -1,4 +1,4 @@
-//! GoodbyeDPI UI 3 motoru: DPI atlatma paket mantigi.
+//! DPI UI motoru: DPI atlatma paket mantigi.
 //!
 //! Bu crate isletim sistemine, surucuye ya da ag erisimine dokunmaz; yalnizca
 //! paket baytlari uzerinde karar verir. WinDivert dongusu servis tarafindadir.

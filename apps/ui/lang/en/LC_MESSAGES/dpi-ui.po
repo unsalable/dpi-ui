@@ -36,23 +36,11 @@ msgstr "All traffic"
 msgid "Genel"
 msgstr "General"
 
-msgid "Windows ile başlar"
-msgstr "Starts with Windows"
-
-msgid "Mac açılınca başlar"
-msgstr "Starts with your Mac"
-
-msgid "Discord, Roblox ve Wattpad gibi engelli siteleri her yöntemle dener; en çok siteyi açanı seçer."
-msgstr "Tries blocked sites like Discord, Roblox and Wattpad with every method; picks the one that opens the most."
-
 msgid "Deneniyor…"
 msgstr "Trying…"
 
 msgid "En iyi yöntemi bul"
 msgstr "Find the best method"
-
-msgid "Elle başlar"
-msgstr "Starts manually"
 
 msgid "Görünüm"
 msgstr "Appearance"
@@ -72,9 +60,6 @@ msgstr "About"
 msgid "İnternet sağlayıcı"
 msgstr "Internet provider"
 
-msgid "Bir site açılmazsa sıradaki yöntemi dene."
-msgstr "If a site doesn't open, try the next method."
-
 msgid "DİĞER YÖNTEMLER"
 msgstr "OTHER METHODS"
 
@@ -93,18 +78,6 @@ msgstr "Encrypted"
 msgid "Yönlendirme"
 msgstr "Redirect"
 
-msgid "Sistem DNS'i kullanılır."
-msgstr "The system DNS is used."
-
-msgid "Sorgular şifreli gider; sağlayıcın göremez."
-msgstr "Queries are encrypted; your provider can't see them."
-
-msgid "Sorgular şifresiz ve standart porttan gider; ağın bazı siteleri engelleyebilir. Şifreli daha güvenilirdir."
-msgstr "Queries are sent unencrypted on the standard port, so your network can block some sites. Encrypted is more reliable."
-
-msgid "Sorgular sunucunun farklı bir portuna yönlendirilir."
-msgstr "Queries are redirected to a different port on the server."
-
 msgid "SUNUCU"
 msgstr "SERVER"
 
@@ -114,17 +87,11 @@ msgstr "SPEED TEST"
 msgid "DETAYLI HIZ TESTİ"
 msgstr "DETAILED SPEED TEST"
 
-msgid "Seçili DNS ile YouTube, Google, Netflix, Prime Video, TikTok, Instagram, Steam, Kick, Spotify ve X'e erişim süresi ölçülür. Motor bağlıysa kapsamdaki sitelere o anki yöntem uygulanır."
-msgstr "Measures how long YouTube, Google, Netflix, Prime Video, TikTok, Instagram, Steam, Kick, Spotify and X take to reach with the selected DNS. If the engine is connected, the current method is applied to sites in scope."
-
 msgid "Siteleri ölç"
 msgstr "Measure sites"
 
 msgid "Durdur"
 msgstr "Stop"
-
-msgid "Her sağlayıcının başlangıç IP'lerine şifreli sorgu gider (DoH 443, DoT 853): discord.com, google.com, youtube.com, wikipedia.org, github.com."
-msgstr "Sends encrypted queries to each provider's bootstrap IPs (DoH 443, DoT 853): discord.com, google.com, youtube.com, wikipedia.org, github.com."
 
 msgid "Ölçülüyor…"
 msgstr "Measuring…"
@@ -141,14 +108,8 @@ msgstr "Use"
 msgid "ÖZEL SUNUCU EKLE"
 msgstr "ADD CUSTOM SERVER"
 
-msgid "IP, IP:port ya da https:// / tls:// adresi."
-msgstr "IP, IP:port, or an https:// / tls:// address."
-
 msgid "Ad (örn. Ev DNS)"
 msgstr "Name (e.g. Home DNS)"
-
-msgid "Adres"
-msgstr "Address"
 
 msgid "Sunucu IP'si (yalnızca https / tls için)"
 msgstr "Server IP (only for https / tls)"
@@ -170,12 +131,6 @@ msgstr "Don't touch DNS while a VPN is connected"
 
 msgid "Ekle"
 msgstr "Add"
-
-msgid "Yalnızca engelli sitelere uygulanır."
-msgstr "Applied only to blocked sites."
-
-msgid "Tüm HTTPS bağlantılarına uygulanır."
-msgstr "Applied to all HTTPS connections."
 
 msgid "Açılmayan siteleri kendiliğinden ekle"
 msgstr "Automatically add sites that don't open"
@@ -243,12 +198,6 @@ msgstr "THEME"
 msgid "DİL"
 msgstr "LANGUAGE"
 
-msgid "Windows'un dilini kullanır"
-msgstr "Uses the Windows language"
-
-msgid "Mac'in dilini kullanır"
-msgstr "Uses your Mac's language"
-
 msgid "Sürüm {}"
 msgstr "Version {}"
 
@@ -260,9 +209,6 @@ msgstr "Install now"
 
 msgid "Şimdi denetle"
 msgstr "Check now"
-
-msgid "MIT lisanslı açık kaynak yazılım."
-msgstr "Open-source software under the MIT license."
 
 msgid "Kaynak kodu"
 msgstr "Source code"
@@ -279,14 +225,53 @@ msgstr "Not checked yet"
 msgid "Kaldır: {}"
 msgstr "Remove: {}"
 
-msgid "Telefon açılınca başlar"
-msgstr "Starts with your phone"
-
 msgid "Telefon açılınca başlat"
 msgstr "Start when the phone turns on"
 
-msgid "Telefonun dilini kullanır"
-msgstr "Uses your phone's language"
-
 msgid "Günlüğü paylaş"
 msgstr "Share log"
+
+msgid "Reklam engelleyici"
+msgstr "Ad blocker"
+
+msgid "İzin ver"
+msgstr "Allow"
+
+msgid "SON ENGELLENENLER"
+msgstr "RECENTLY BLOCKED"
+
+msgid "Engellenen"
+msgstr "Blocked"
+
+msgid "İZİN VERİLENLER"
+msgstr "ALLOWED"
+
+msgid "Bu sunucu bazı ağlarda çalışmayabilir. Şifreli daha güvenilirdir."
+msgstr "This server may not work on some networks. Encrypted is more reliable."
+
+msgid "IP, https:// ya da tls:// adresi"
+msgstr "IP, https:// or tls:// address"
+
+msgid "KORUMA SEVİYESİ"
+msgstr "PROTECTION LEVEL"
+
+msgid "Az"
+msgstr "Low"
+
+msgid "Reklamlar"
+msgstr "Ads"
+
+msgid "Orta"
+msgstr "Medium"
+
+msgid "Reklamlar, izleyiciler ve zararlı siteler"
+msgstr "Ads, trackers and harmful sites"
+
+msgid "Maksimum"
+msgstr "Maximum"
+
+msgid "Hepsi, çerez pencereleri ve güvensiz site uyarısı"
+msgstr "Everything, cookie pop-ups and insecure site warnings"
+
+msgid "Destek ol"
+msgstr "Support"

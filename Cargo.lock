@@ -19,6 +19,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
+name = "adblock"
+version = "3.1.9"
+dependencies = [
+ "engine",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1248,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "dnsclient"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
  "rcgen",
  "rustls",
@@ -1283,8 +1290,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "dpi-ui"
+version = "3.1.9"
+dependencies = [
+ "block2 0.6.2",
+ "engine",
+ "macservice",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "png",
+ "proxy",
+ "serde",
+ "serde_json",
+ "shared",
+ "slint",
+ "slint-build",
+ "tray-icon",
+ "windows-sys 0.61.2",
+ "winresource",
+]
+
+[[package]]
 name = "dpi-ui-mobile"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
  "engine",
  "jni 0.22.4",
@@ -1298,6 +1327,24 @@ dependencies = [
  "slint-build",
  "tokio",
  "tun2proxy",
+]
+
+[[package]]
+name = "dpi-ui-service"
+version = "3.1.9"
+dependencies = [
+ "dnsclient",
+ "engine",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "shared",
+ "webpki-roots",
+ "windivert",
+ "windows-service",
+ "windows-sys 0.61.2",
+ "winresource",
 ]
 
 [[package]]
@@ -1360,7 +1407,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -2053,45 +2100,6 @@ dependencies = [
  "glib-sys",
  "libc",
  "system-deps",
-]
-
-[[package]]
-name = "goodbyedpi3-service"
-version = "3.1.8"
-dependencies = [
- "dnsclient",
- "engine",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "shared",
- "webpki-roots",
- "windivert",
- "windows-service",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "goodbyedpi3-ui"
-version = "3.1.8"
-dependencies = [
- "block2 0.6.2",
- "engine",
- "macservice",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "png",
- "proxy",
- "serde",
- "serde_json",
- "shared",
- "slint",
- "slint-build",
- "tray-icon",
- "windows-sys 0.61.2",
- "winresource",
 ]
 
 [[package]]
@@ -3302,10 +3310,12 @@ dependencies = [
 
 [[package]]
 name = "macservice"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
+ "adblock",
  "dnsclient",
  "engine",
+ "flate2",
  "libc",
  "proxy",
  "ring",
@@ -4475,7 +4485,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proxy"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
  "dnsclient",
  "engine",
@@ -4719,7 +4729,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "release-tool"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
  "ring",
  "serde_json",
@@ -5059,7 +5069,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
  "engine",
  "serde",
@@ -6686,7 +6696,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windivert"
-version = "3.1.8"
+version = "3.1.9"
 dependencies = [
  "windows-sys 0.61.2",
 ]

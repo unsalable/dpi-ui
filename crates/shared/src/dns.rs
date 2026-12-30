@@ -9,6 +9,7 @@ pub struct DnsPreset {
     pub id: &'static str,
     pub name: &'static str,
     pub name_en: &'static str,
+    /// Ekranda adin altinda: sunucuyu secmeye yarayan tek satir.
     pub description: &'static str,
     pub description_en: &'static str,
     /// Sifreli DNS adresi: `https://...` (DoH) ya da `tls://host` (DoT). Bos degilse desteklenir.

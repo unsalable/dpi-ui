@@ -371,3 +371,117 @@ fn socks5_udp_associate_relays_datagrams_untouched() {
     }
     assert_eq!(proxy.stats().active, 0, "iliski kapanmali");
 }
+
+/// Reklam engelleyici: engellenen ada hangi yoldan gelinirse gelinsin sunucuya baglanilmaz;
+/// digerleri (ve suzgec kalkinca hepsi) gecer.
+#[test]
+fn filtered_hosts_are_refused_on_every_path() {
+    let (port, rx) = echo_server();
+    let (proxy, events) = start(Desync::default());
+    let ad = format!("cdn.{NAME}");
+    let blocked = ad.clone();
+    proxy.set_filter(Some(Arc::new(move |h: &str, _: u16| h == blocked)));
+
+    let mut c = client(&proxy);
+    write!(c, "CONNECT {ad}:{port} HTTP/1.1\r\n\r\n").unwrap();
+    assert!(read_head(&mut c).starts_with("HTTP/1.1 403"));
+    let mut c = client(&proxy);
+    write!(c, "GET http://{ad}:{port}/reklam.js HTTP/1.1\r\nHost: {ad}\r\n\r\n").unwrap();
+    assert!(read_head(&mut c).starts_with("HTTP/1.1 403"));
+    let by_name = |name: &str| {
+        let mut a = vec![3, name.len() as u8];
+        a.extend_from_slice(name.as_bytes());
+        a
+    };
+    assert_eq!(socks_request(&mut client(&proxy), 1, &by_name(&ad), port)[1], 2);
+    assert_eq!(proxy.stats().blocked, 3);
+    assert!(events.lock().unwrap().iter().all(|e| matches!(e, Event::Blocked { host } if *host == ad)), "hedefe baglanilmamali");
+
+    // IP ile gelen baglantida ad ilk mesajdan okunur; mesaj sunucuya gitmez.
+    let mut c = client(&proxy);
+    assert_eq!(socks_request(&mut c, 1, &[1, 127, 0, 0, 1], port)[1], 0);
+    c.write_all(&engine::fakes::build_client_hello(&ad, 517, false)).unwrap();
+    assert!(matches!(c.read(&mut [0u8; 16]), Ok(0) | Err(_)), "baglanti hemen kapanmali");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), b"", "reklam sunucusuna veri gitmemeli");
+    assert_eq!(proxy.stats().blocked, 4);
+
+    // Engellenmeyen ad gecer; suzgec kalkinca reklam adi da.
+    assert_eq!(socks_request(&mut client(&proxy), 1, &by_name(NAME), port)[1], 0);
+    proxy.set_filter(None);
+    assert_eq!(socks_request(&mut client(&proxy), 1, &by_name(&ad), port)[1], 0);
+}
+
+/// UDP (QUIC): engellenen ada giden datagram dusurulur, digerleri degismeden gecer.
+#[test]
+fn filtered_names_are_dropped_over_udp() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (proxy, _) = start(Desync::default());
+    let asked = Arc::new(Mutex::new(0));
+    let n = asked.clone();
+    proxy.set_filter(Some(Arc::new(move |h: &str, _: u16| {
+        *n.lock().unwrap() += 1;
+        h.starts_with("cdn.")
+    })));
+    let mut control = client(&proxy);
+    let reply = socks_request(&mut control, 3, &[1, 0, 0, 0, 0], 0);
+    let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]])));
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let send = |name: &str, body: &[u8]| {
+        let mut d = vec![0, 0, 0, 3, name.len() as u8];
+        d.extend_from_slice(name.as_bytes());
+        d.extend_from_slice(&port.to_be_bytes());
+        d.extend_from_slice(body);
+        udp.send_to(&d, relay).unwrap();
+    };
+    for _ in 0..5 {
+        send(&format!("cdn.{NAME}"), b"reklam");
+    }
+    send(NAME, b"oyun");
+    let mut buf = [0u8; 64];
+    let (len, _) = server.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..len], b"oyun", "ilk ulasan paket reklam olmamali");
+    assert_eq!(*asked.lock().unwrap(), 2, "karar ad basina bir kez");
+}
+
+/// Sifresiz sayfa acilisi korumaya sorulur; uygulama istekleri ve baska protokoller degismeden gecer.
+/// (Port 80 yerel olarak acilamayabilir: gecen istekler 127.0.0.1:80'e gider, yanit beklenmez.)
+#[test]
+fn page_guard_sees_only_browser_navigations() {
+    let (proxy, _) = start(Desync::default());
+    let ad = format!("cdn.{NAME}");
+    let blocked = ad.clone();
+    proxy.set_filter(Some(Arc::new(move |h: &str, _: u16| h == blocked)));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    proxy.set_guard(Some(Arc::new(move |r: &proxy::PageRequest<'_>| {
+        log.lock().unwrap().push(format!("{} {} {}", r.host, r.path, r.blocked));
+        Some(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 5\r\n\r\nuyari".to_vec())
+    })));
+    let ask = |addr: Vec<u8>, request: &[&[u8]]| {
+        let mut c = client(&proxy);
+        assert_eq!(socks_request(&mut c, 1, &addr, 80)[1], 0);
+        for part in request {
+            c.write_all(part).unwrap();
+            thread::sleep(Duration::from_millis(30));
+        }
+        let _ = c.shutdown(Shutdown::Write);
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let name = |n: &str| [&[3, n.len() as u8][..], n.as_bytes()].concat();
+    const NAV: &[u8] = b"\r\nHost: test.example\r\nUpgrade-Insecure-Requests: 1\r\n\r\n";
+    // Istek parca parca gelse de.
+    assert!(ask(name(NAME), &[b"GE", b"T /a?b=1 HTTP/1.1", NAV]).ends_with("uyari"));
+    // Adi IP olarak cozen tarayici: ad istekten okunur.
+    assert!(ask(vec![1, 127, 0, 0, 1], &[b"GET / HTTP/1.1", NAV]).ends_with("uyari"));
+    assert!(ask(name(&ad), &[b"GET /r HTTP/1.1", NAV]).ends_with("uyari"));
+    // Sayfa olmayan istekler sorulmaz; engelli ad yine kapanir.
+    for other in [&b"GET /api HTTP/1.1\r\nHost: x\r\n\r\n"[..], b"POST / HTTP/1.1\r\nUpgrade-Insecure-Requests: 1\r\n\r\n", b"\xef\xef\xef\xef rastgele protokol"] {
+        assert_eq!(ask(name(&ad), &[other]), "");
+        assert!(!ask(name(NAME), &[other]).ends_with("uyari"));
+    }
+    assert_eq!(*seen.lock().unwrap(), [format!("{NAME} /a?b=1 false"), format!("{NAME} / false"), format!("{ad} /r true")]);
+}

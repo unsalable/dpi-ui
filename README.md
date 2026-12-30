@@ -49,6 +49,8 @@ Kurulu uygulama sonraki sürümlere kendiliğinden geçer.
   olduğunu gösterir ve durdurulabilir. (Mullvad'ın herkese açık DNS'i Kasım 2026'da kapandığı için kaldırıldı.)
 - **Detaylı hız testi:** o anki yöntem ve DNS ile YouTube, Google, Netflix, Prime Video,
   TikTok, Instagram, Steam, Kick, Spotify ve X'e erişim süresi ölçülür.
+- **Reklam engelleyici (Android):** kendi anahtarıyla açılır, DPI kapalıyken de çalışır. Reklam ve
+  izleme sunucularına giden bağlantıları bütün uygulamalarda keser.
 - **Çakışma uyarısı:** aynı anda çalışan GoodbyeDPI ya da zapret'i fark edip bildirir.
 - **Otomatik güncelleme:** yeni sürümler bu depodaki [Releases](https://github.com/unsalable/dpi-ui/releases)
   sayfasından gelir; paket yalnızca imzası doğrulanırsa kurulur.
@@ -87,9 +89,22 @@ Ayrıntılı kurulum notu: [installer/mac/RELEASE_NOTES.md](installer/mac/RELEAS
 telefona indirip açın (Android 8 ve üstü, 64-bit). İlk kurulumda Android "bilinmeyen uygulamalar"
 iznini bir kez sorar. Arayüz bilgisayardakiyle aynıdır; ilk bağlanışta Android VPN iznini sorar.
 
-Bağlıyken bildirimde yöntem ve DNS görünür, "Bağlantıyı kes" oradadır; bildirim panelindeki
+Bağlıyken bildirimde yöntem ve DNS görünür, "Kapat" oradadır; bildirim panelindeki
 **DPI UI** hızlı ayarı tek dokunuşla bağlar/keser. "Telefon açılınca başlat" açıksa telefon
 açılınca kendiliğinden bağlanır.
+
+#### Koruma kendiliğinden kapanıyorsa
+
+Bazı telefonlar pil için arkadaki uygulamaları zorla kapatır; o zaman DPI ve reklam engelleyici de
+durur. Bir kez şu ayarı yapın (menü adları sürüme göre biraz değişebilir):
+
+| Telefon | Yapılacak |
+| --- | --- |
+| **Xiaomi, Redmi, POCO** | Ayarlar → Uygulamalar → Uygulamaları yönet → DPI UI: **Otomatik başlatma**'yı açın, **Pil tasarrufu**'nu **Kısıtlama yok** yapın. Son uygulamalar ekranında uygulamanın kartına basılı tutup **kilit** simgesine dokunun. |
+| **Samsung** | Ayarlar → Pil (ve cihaz bakımı) → **Arka plan kullanım sınırları**: DPI UI'yi hiç uyku moduna alınmayan uygulamalara ekleyin. |
+| **Oppo, Realme, OnePlus, Vivo, Huawei, Honor** | Uygulamanın pil ayarında **arka planda çalışmaya** ve **otomatik başlatmaya** izin verin. |
+
+Diğer modeller için: [dontkillmyapp.com](https://dontkillmyapp.com).
 
 ## Nasıl çalışır
 
@@ -126,6 +141,28 @@ telefonun trafiği bu arayüzden uygulamanın içindeki yerel proxy'ye gelir; pr
 sitelere giden ilk mesajı böler (TLS kaydı bölme), gerisini olduğu gibi geçirir. Trafik hiçbir
 sunucuya gönderilmez; "VPN" yalnızca Android'in trafiği uygulamaya vermesinin yoludur. UDP (oyunlar,
 sesli görüşme) dokunulmadan geçer.
+
+</details>
+
+<details>
+<summary><b>Android reklam engelleyicisi</b></summary>
+
+Uygulamaların trafiği şifreli olduğu için karar bağlanılan alan adına göre verilir: ad listedeyse
+bağlantı telefondan hiç çıkmaz. DPI ile iki ayrı anahtardır; ikisi de aynı VPN arayüzünü kullanır,
+biri kapanınca diğeri kesilmeden sürer. Kural motoru (`crates/adblock`) bu uygulama için yazılmıştır;
+küçük bir temel liste gömülüdür, tam listeleri (200 binden fazla kural; telefon üreticilerinin kendi
+reklamları dahil) telefon ilk açılışta kaynaklarından indirir ve üç günde bir yeniler.
+
+| Seviye | Ne yapar |
+| --- | --- |
+| **Az** | Reklamları engeller. |
+| **Orta** | İzleyicileri ve dolandırıcı/zararlı siteleri de engeller; zararlı bir site engellenince bildirimle haber verir. |
+| **Maksimum** | Daha sıkı listeler kullanır, çerez onay pencerelerini gösteren hizmetleri engeller (onay verilmemiş olur). Şifresiz (`http://`) açılan siteyi varsa güvenli sürümüne geçirir, yoksa ya da sertifikası geçersizse uyarı sayfası gösterir. Bazı sitelerde bir özellik bozulabilir. |
+Engellenen adresler telefondan çıkmaz ve diske yazılmaz.
+
+Sınırları: şifreli sayfanın içine bakılamaz. YouTube ve Instagram gibi reklamı içerikle aynı sunucudan
+veren uygulamalarda reklam ayırt edilemez; sitenin kendi hazırladığı çerez penceresi kapatılamaz; sayfada reklamın yeri boş kalabilir; izleyince ödül veren reklamlar açılmaz. Bir
+uygulama bozulursa engellenen adresine **Reklam engelleyici → Son engellenenler**'den izin verilir.
 
 </details>
 
@@ -184,6 +221,7 @@ bash installer/mac/package.sh   # -> build/DPI-UI-Mac.dmg ve build/DPI-UI-Mac.zi
 | `apps/mobile`, `apps/android` | Android: Rust kütüphanesi (masaüstü arayüz kodunu ortak kullanır, kök ekran `apps/ui/ui/mobile.slint`) ve Java kabuğu (VPN hizmeti, bildirim, açılış alıcısı, hızlı ayar) |
 | `crates/engine` | Windows DPI motoru: paket işleme, hazır yöntemler, site listesi |
 | `crates/proxy` | Mac ve Android motoru: yerel proxy, PAC, istek bölme |
+| `crates/adblock` | Reklam engelleyicinin kural motoru ve gömülü temel liste |
 | `crates/macservice` | Mac ve Android'de motoru yöneten uygulama içi hizmet |
 | `crates/dnsclient` | DoH/DoT istemcisi ve önbellek |
 | `crates/shared` | Ayarlar, süreçler arası iletişim, çeviri, güncelleme doğrulaması |
@@ -203,12 +241,12 @@ bağlanma animasyonunun ekran görüntülerini PNG olarak yazar.
 <summary>Pencere ve tepsi kapanma senaryoları</summary>
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File perf\quit-test.ps1 -Exe target\release\GoodbyeDPI3.exe
-powershell -ExecutionPolicy Bypass -File perf\tray-menu-test.ps1 -Exe target\release\GoodbyeDPI3.exe
-powershell -ExecutionPolicy Bypass -File perf\repaint-test.ps1 -Exe target\release\GoodbyeDPI3.exe
-powershell -ExecutionPolicy Bypass -File perf\minimize-test.ps1 -Exe target\release\GoodbyeDPI3.exe
-powershell -ExecutionPolicy Bypass -File perf\tray-cursor-test.ps1 -Exe target\release\GoodbyeDPI3.exe
-powershell -ExecutionPolicy Bypass -File perf\update-close-test.ps1 -Exe target\release\GoodbyeDPI3.exe -Window
+powershell -ExecutionPolicy Bypass -File perf\quit-test.ps1 -Exe target\release\DPI-UI.exe
+powershell -ExecutionPolicy Bypass -File perf\tray-menu-test.ps1 -Exe target\release\DPI-UI.exe
+powershell -ExecutionPolicy Bypass -File perf\repaint-test.ps1 -Exe target\release\DPI-UI.exe
+powershell -ExecutionPolicy Bypass -File perf\minimize-test.ps1 -Exe target\release\DPI-UI.exe
+powershell -ExecutionPolicy Bypass -File perf\tray-cursor-test.ps1 -Exe target\release\DPI-UI.exe
+powershell -ExecutionPolicy Bypass -File perf\update-close-test.ps1 -Exe target\release\DPI-UI.exe -Window
 ```
 
 </details>
@@ -216,14 +254,14 @@ powershell -ExecutionPolicy Bypass -File perf\update-close-test.ps1 -Exe target\
 Güncelleme denetimi (yönetici gerekmez; indirir ve doğrular, kurmaz):
 
 ```powershell
-target\release\GoodbyeDPI3-Service.exe --check-update --as-version 3.0.0-rc.1
+target\release\DPI-UI-Service.exe --check-update --as-version 3.0.0-rc.1
 ```
 
 Canlı motor testi (yönetici terminali, uygulamada bağlantı kesikken):
 
 ```powershell
-& "C:\Program Files\DPI UI\GoodbyeDPI3-Service.exe" --probe
-& "C:\Program Files\DPI UI\GoodbyeDPI3-Service.exe" --dns-bench
+& "C:\Program Files\DPI UI\DPI-UI-Service.exe" --probe
+& "C:\Program Files\DPI UI\DPI-UI-Service.exe" --dns-bench
 ```
 
 ## Sürüm yayınlama
@@ -236,6 +274,8 @@ sürümü kabul etmez.
 ```powershell
 powershell -ExecutionPolicy Bypass -File release.ps1 -Version 3.0.1 -Bump -Notes "Değişiklikler"
 ```
+
+Sürüm notları `docs/surum-notlari/<sürüm>.md` dosyasından alınır (varsa `-Notes` gerekmez).
 
 `release.ps1` Windows yayınından sonra APK'yi derleyip yayına ekler (`release-android.ps1`,
 `-NoAndroid` ile atlanır), ardından GitHub'ın ürettiği Mac paketini bekleyip yerel anahtarla imzalar
@@ -254,6 +294,7 @@ Android (8+, 64-bit) with the same interface.
   Mullvad public DNS was removed after it shut down in November 2026. The DNS speed test
   can be stopped, and Detailed speed test measures YouTube, Google, Netflix, Prime Video,
   TikTok, Instagram, Steam, Kick, Spotify and X with the current DNS.
+- Android: a built-in ad blocker with its own switch; it works with the bypass on or off.
 - No traffic is sent to any server. Updates install only after an Ed25519 signature check.
 
 Download from [Releases](https://github.com/unsalable/dpi-ui/releases/latest). To switch the

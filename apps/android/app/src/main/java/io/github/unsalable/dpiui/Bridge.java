@@ -1,11 +1,13 @@
 package io.github.unsalable.dpiui;
 
+import android.app.UiModeManager;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -69,6 +71,16 @@ final class Bridge {
         });
     }
 
+    /** Tehlikeli site engellendi: bildirim. */
+    static void warnThreat(String host, String title, String open) {
+        MAIN.post(() -> {
+            DpiVpnService service = DpiVpnService.instance;
+            if (service != null) {
+                service.warnThreat(host, title, open);
+            }
+        });
+    }
+
     static boolean nightMode() {
         int mode = app.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         return mode != Configuration.UI_MODE_NIGHT_NO;
@@ -79,11 +91,34 @@ final class Bridge {
         return Settings.Global.getFloat(app.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f;
     }
 
+    /** Arayuz ilk karesini cizdi: acilis logosu kalkabilir. */
+    static void firstFrame() {
+        MAIN.post(() -> {
+            MainActivity activity = MainActivity.current;
+            if (activity != null) {
+                activity.firstFrame();
+            }
+        });
+    }
+
     static void setDarkTheme(boolean dark) {
         MAIN.post(() -> {
             MainActivity activity = MainActivity.current;
             if (activity != null) {
                 activity.applySystemBars(dark);
+            }
+        });
+    }
+
+    /** Secilen tema (0 sistem, 1 koyu, 2 acik) saklanir; acilis ekrani buna gore renklenir (Android 12+). */
+    static void setThemeMode(int theme) {
+        if (Build.VERSION.SDK_INT < 31) {
+            return;
+        }
+        MAIN.post(() -> {
+            UiModeManager ui = app.getSystemService(UiModeManager.class);
+            if (ui != null) {
+                ui.setApplicationNightMode(theme == 1 ? UiModeManager.MODE_NIGHT_YES : theme == 2 ? UiModeManager.MODE_NIGHT_NO : UiModeManager.MODE_NIGHT_AUTO);
             }
         });
     }

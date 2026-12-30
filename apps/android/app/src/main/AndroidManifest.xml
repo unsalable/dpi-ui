@@ -51,6 +51,11 @@
                 android:value="true" />
         </service>
 
+        <!-- Surec oldurulurse korumayi geri getirir. -->
+        <service
+            android:name=".KeepAlive"
+            android:exported="false" />
+
         <!-- Bildirim panelindeki hizli ayar: tek dokunusla baglan / kes. -->
         <service
             android:name=".ToggleTile"

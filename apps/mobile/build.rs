@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 /// Masaustu arayuzunun ceviri alani (paket adi).
-const DOMAIN: &str = "goodbyedpi3-ui";
+const DOMAIN: &str = "dpi-ui";
 
 fn main() {
     // Slint .po dosyasini bu paketin adiyla arar; ortak dosyalar derleme klasorune o adla kopyalanir.

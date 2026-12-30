@@ -2,7 +2,7 @@
 # kalirsa Windows menunun ustunde bekleme (yukleniyor) imlecini gosteriyordu.
 # Imlec oynatilmaz: menunun pencere sinifindaki imlec okunur ve sistemin ok imleciyle karsilastirilir.
 # Kullanicinin acik uygulamasindan ayri adlarla calisir (GDPI3_INSTANCE).
-# Ornek: powershell -ExecutionPolicy Bypass -File perf\tray-cursor-test.ps1 -Exe target\debug\GoodbyeDPI3.exe
+# Ornek: powershell -ExecutionPolicy Bypass -File perf\tray-cursor-test.ps1 -Exe target\debug\DPI-UI.exe
 # Not: dosya bilerek yalnizca ASCII karakter icerir (Windows PowerShell 5.1 BOM'suz UTF-8'i yanlis okur).
 param(
     [Parameter(Mandatory = $true)] [string] $Exe
@@ -35,7 +35,7 @@ function Check([string] $name, [bool] $ok) {
 }
 function Find-Menu {
     for ($i = 0; $i -lt 30; $i++) {
-        $h = [W32C]::FindOf("GoodbyeDPI3TrayMenu", $tray.Id)
+        $h = [W32C]::FindOf("DpiUiTrayMenu", $tray.Id)
         if ($h -ne [IntPtr]::Zero) { return $h }
         Start-Sleep -Milliseconds 100
     }
@@ -45,7 +45,7 @@ function Find-Menu {
 # alinamayinca hemen kapanabilir; bu yuzden birkac kez denenir.
 function Open-Menu {
     for ($try = 0; $try -lt 4; $try++) {
-        $trayWnd = [W32C]::FindOf("GoodbyeDPI3Tray", $tray.Id)
+        $trayWnd = [W32C]::FindOf("DpiUiTray", $tray.Id)
         # WM_APP+1 (tepsi simgesi bildirimi), lParam = WM_CONTEXTMENU
         [void][W32C]::PostMessage($trayWnd, 0x8001, [IntPtr]::Zero, [IntPtr]0x007B)
         $h = Find-Menu
@@ -59,7 +59,7 @@ $GCLP_HCURSOR = -12
 $env:GDPI3_TEST = "1"; $env:GDPI3_INSTANCE = ".cursortest"
 $tray = Start-Process -FilePath $Exe -ArgumentList "--tray" -PassThru
 try {
-    for ($i = 0; $i -lt 30 -and [W32C]::FindOf("GoodbyeDPI3Tray", $tray.Id) -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 100 }
+    for ($i = 0; $i -lt 30 -and [W32C]::FindOf("DpiUiTray", $tray.Id) -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 100 }
     $menu = Open-Menu
     Check "menu acildi" ($menu -ne [IntPtr]::Zero)
     $c = [W32C]::GetClassLongPtr($menu, $GCLP_HCURSOR)

@@ -1,6 +1,6 @@
 # Performans olcumu: bir sureci baslatir, RAM/CPU'yu ornekler, istenirse pencere goruntusu alir.
 # Ornek:
-#   powershell -File perf\measure.ps1 -Exe target\release\GoodbyeDPI3.exe -Seconds 10
+#   powershell -File perf\measure.ps1 -Exe target\release\DPI-UI.exe -Seconds 10
 #   powershell -File perf\measure.ps1 -Exe ... -EnvVars "GDPI_DEMO=1;X=2" -Shots "1,4.5,6"
 # Not: dosya bilerek yalnizca ASCII karakter icerir (Windows PowerShell 5.1 BOM'suz UTF-8'i yanlis okur).
 param(

@@ -28,7 +28,11 @@ export component AppWindow inherits Window {
     property <length> keyboard: root.virtual-keyboard-size.height > 0
         ? max(0px, root.height - root.virtual-keyboard-position.y)
         : 0px;
-    property <length> bottom-inset: max(max(root.safe-area-insets.bottom, root.test-inset-bottom), root.keyboard);
+    /// Klavye kapanirken sayfa yavasca asagi uzar. Sayfanin boyu canlandirilsaydi pencere ilk
+    /// boyutunu alirken (acilis) butun ekran yukaridan asagi kayardi.
+    property <length> keyboard-room: root.keyboard;
+    animate keyboard-room { duration: Motion.base; easing: ease-out; }
+    property <length> bottom-inset: max(max(root.safe-area-insets.bottom, root.test-inset-bottom), root.keyboard-room);
 
     in-out property <int> depth <=> body.depth;
     in-out property <int> sub <=> body.sub;
@@ -89,8 +93,6 @@ export component AppWindow inherits Window {
             x: root.safe-area-insets.left + (parent.room - self.width) / 2;
             y: root.top-inset;
             height: root.height - root.top-inset - root.bottom-inset;
-            // Klavye kapanirken sayfa yavasca asagi uzar.
-            animate height { duration: Motion.base; easing: ease-out; }
             page-changed(d, s) => {
                 // Metin alanindan cikinca da geri tusu ekranlari gezsin.
                 keys.focus();
