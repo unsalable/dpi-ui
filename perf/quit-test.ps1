@@ -1,6 +1,6 @@
 # Pencere/tepsi yasam dongusu testi: gercek surecler, kullanicinin acik uygulamasindan ayri adlarla
 # (GDPI3_INSTANCE). Ayarlara dokunmaz (GDPI3_TEST).
-# Ornek: powershell -ExecutionPolicy Bypass -File perf\quit-test.ps1 -Exe target\release\GoodbyeDPI3.exe
+# Ornek: powershell -ExecutionPolicy Bypass -File perf\quit-test.ps1 -Exe target\release\DPI-UI.exe
 # Not: dosya bilerek yalnizca ASCII karakter icerir (Windows PowerShell 5.1 BOM'suz UTF-8'i yanlis okur).
 param([Parameter(Mandatory = $true)] [string] $Exe)
 

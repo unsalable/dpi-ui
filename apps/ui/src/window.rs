@@ -7,17 +7,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine::presets;
-use shared::config::{AppConfig, CustomDns, CustomDnsKind, DnsMode, UpdateMode};
+use shared::config::{AdblockLevel, AppConfig, CustomDns, CustomDnsKind, DnsMode, UpdateMode};
 use shared::i18n::{self, Language};
 use shared::t;
 use shared::update::{UpdateState, UpdateStatus};
-use shared::ipc::{self, EngineState, EngineStatus, Event, LearnedHost, Request, Response, StateSnapshot};
+use shared::ipc::{self, AdblockStatus, EngineState, EngineStatus, Event, LearnedHost, Request, Response, StateSnapshot};
 // Android'de pencere winit'in degil, Slint'in Android katmaninin.
 #[cfg(not(target_os = "android"))]
 use slint::winit_030::{WinitWindowAccessor, winit};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
-#[cfg(windows)]
-use slint::TimerMode;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::client::{Client, Incoming};
 use crate::prefs::{self, Prefs};
@@ -30,6 +28,15 @@ const MIN_BUSY: Duration = Duration::from_millis(750);
 const MAX_PENDING: Duration = Duration::from_secs(6);
 /// Guncelleme kurulurken pencere bu kadar sonra kapanir (bildirim okunabilsin; servis 5 sn bekler).
 const UPDATE_CLOSE_DELAY: Duration = Duration::from_millis(1500);
+/// Telefonda motor uygulamayla birlikte baslar: ilk anda baglanti yoksa "motor hizmeti kapali"
+/// denmez, bu kadar beklenir.
+const STARTUP_GRACE: Duration = Duration::from_secs(4);
+/// Reklam engelleyicinin sayaci ekrandayken bu arayla yenilenir.
+const ADBLOCK_POLL: Duration = Duration::from_secs(2);
+/// Reklam engelleyici sayfasinda gosterilen son engellenen adres sayisi.
+const ADBLOCK_RECENT: usize = 5;
+/// `Shell.sub`: reklam engelleyici sayfasi.
+const ADBLOCK_PAGE: i32 = 7;
 /// Hizmet kapaliyken degistirilen ayar: hizmet bu surede acilmazsa degisiklik geri alinir.
 const SERVICE_START_WAIT: Duration = Duration::from_secs(15);
 
@@ -61,11 +68,17 @@ struct Ctx {
     /// suresi dolan zamanlayici yalnizca kendi grubunu atar.
     pending_edits: RefCell<Vec<PendingEdit>>,
     pending_batch: Cell<u32>,
+    /// Telefonda reklam engelleyicinin sayacini yeniler; uygulama arkadayken durur.
+    adblock_timer: Timer,
+    /// Yaniti beklenen ac/kapa istekleri (VPN izni ve kurulumu birkac saniye surebilir). Hizli
+    /// dokunusta ilk yanit gelince anahtar eski haline donmesin diye sayilir.
+    adblock_pending: Cell<u32>,
     /// Hizmetin veri klasoru: hizmet kapaliyken ayar buradan okunur. Testlerde gercek klasor
     /// okunmaz (`GDPI3_DATA_DIR` verilmedikce).
     saved_dir: RefCell<Option<std::path::PathBuf>>,
     /// GDPI3_TEST: gercek oturum acilisi kaydina, tepsiye ve v1 gocune dokunma.
     test_mode: bool,
+    opened: Instant,
 }
 
 thread_local! {
@@ -86,6 +99,57 @@ fn now_ms() -> u64 {
 
 fn s(v: impl Into<SharedString>) -> SharedString {
     v.into()
+}
+
+/// "Hizli" ve "yavas" sinirlari (ms): DNS yaniti ve bir sitenin acilmasi (DNS + TLS + ilk yanit).
+const DNS_SPEED: (u32, u32) = (80, 150);
+const SITE_SPEED: (u32, u32) = (400, 800);
+
+/// Hiz testi cubuklarinin olcegi. Cubuk sureyle uzar: en yavas sonuc tam dolu; hepsi hizliysa
+/// hepsi kisa kalir (olcek "yavas" sinirinin altina inmez). Tek bir asiri yavas sonuc
+/// digerlerini gorunmez yapmasin diye ust siniri da var.
+struct SpeedScale {
+    fast: u32,
+    slow: u32,
+    full: u32,
+}
+
+impl SpeedScale {
+    fn new((fast, slow): (u32, u32), slowest: Option<u32>) -> Self {
+        Self { fast, slow, full: slowest.unwrap_or(slow).clamp(slow, slow * 2) }
+    }
+
+    /// `ms` yoksa olcum basarisizdir; `error` gosterilir.
+    fn item(&self, id: &str, name: &str, ms: Option<u32>, error: String) -> BenchItem {
+        let value = ms.unwrap_or(0);
+        BenchItem {
+            id: s(id),
+            name: s(name),
+            ms: value as i32,
+            ok: ms.is_some(),
+            ratio: (value as f32 / self.full as f32).min(1.0),
+            note: s(ms.map_or(error, |ms| format!("{ms} ms"))),
+            level: if value <= self.fast { 0 } else if value <= self.slow { 1 } else { 2 },
+        }
+    }
+}
+
+/// DNS hiz testinin satirlari: en hizli ustte, yanit vermeyenler altta.
+pub(crate) fn bench_items(results: &[ipc::BenchEntry]) -> Vec<BenchItem> {
+    let ms = |r: &ipc::BenchEntry| r.median_ms.filter(|_| r.ok == r.total);
+    let mut sorted: Vec<_> = results.iter().collect();
+    sorted.sort_by_key(|r| ms(r).unwrap_or(u32::MAX));
+    let scale = SpeedScale::new(DNS_SPEED, results.iter().filter_map(ms).max());
+    sorted.iter().map(|r| scale.item(&r.id, &r.name, ms(r), t!("hata", "error"))).collect()
+}
+
+/// Detayli hiz testinin satirlari (ayni duzen).
+pub(crate) fn ping_items(results: &[ipc::SitePingEntry]) -> Vec<BenchItem> {
+    let ms = |r: &ipc::SitePingEntry| r.total_ms.filter(|_| r.ok);
+    let mut sorted: Vec<_> = results.iter().collect();
+    sorted.sort_by_key(|r| ms(r).unwrap_or(u32::MAX));
+    let scale = SpeedScale::new(SITE_SPEED, results.iter().filter_map(ms).max());
+    sorted.iter().map(|r| scale.item(&r.id, &r.name, ms(r), r.error.as_deref().map_or_else(|| t!("hata", "error"), ping_error))).collect()
 }
 
 fn ping_error(code: &str) -> String {
@@ -157,10 +221,13 @@ impl Ctx {
             update_requested: Cell::new(false),
             pending_edits: RefCell::new(Vec::new()),
             pending_batch: Cell::new(0),
+            adblock_timer: Timer::default(),
+            adblock_pending: Cell::new(0),
             saved_dir: RefCell::new(
                 (!test_mode || std::env::var_os("GDPI3_DATA_DIR").is_some()).then(shared::paths::service_data_dir),
             ),
             test_mode,
+            opened: Instant::now(),
         }
     }
 
@@ -400,6 +467,17 @@ impl Ctx {
         let st = app.global::<AppState>();
         let e = self.engine.borrow();
         st.set_service_missing(!self.connected.get());
+        // Dokunulan anahtar hizmetin yanitini beklerken eski degerine donmesin.
+        if self.adblock_pending.get() == 0 {
+            st.set_ad_on(self.connected.get() && e.ad_blocking);
+        }
+        if !self.connected.get() && cfg!(target_os = "android") && self.opened.elapsed() < STARTUP_GRACE {
+            // Durum gelince yazi belirir; gelmezse `run`daki zamanlayici gercek durumu gosterir.
+            st.set_power(PowerState::Off);
+            st.set_status_title(s(""));
+            st.set_status_sub(s(""));
+            return;
+        }
         if !self.connected.get() {
             st.set_power(PowerState::Off);
             st.set_status_title(s(t!("Motor hizmeti kapalı", "Engine service is off")));
@@ -439,11 +517,6 @@ impl Ctx {
         }
         #[cfg(target_os = "macos")]
         crate::macapp::show_state(power, &title);
-        // Android: bagliyken kalici bildirimde yontem ve DNS.
-        #[cfg(target_os = "android")]
-        if e.state == EngineState::On {
-            winsys::show_connected(&format!("{} · {}", e.method_name, e.dns_name));
-        }
         st.set_power(power);
         st.set_status_title(s(title));
         st.set_status_sub(s(sub));
@@ -561,6 +634,14 @@ impl Ctx {
         update(st.get_targets(), host_items(&cfg.scope.targets), |m| st.set_targets(m));
         update(st.get_excluded(), host_items(&cfg.scope.excluded), |m| st.set_excluded(m));
 
+        // Reklam engelleyici (telefon).
+        st.set_ad_level(match cfg.adblock.level {
+            AdblockLevel::Low => 0,
+            AdblockLevel::Medium => 1,
+            AdblockLevel::Max => 2,
+        });
+        update(st.get_ad_allowed(), host_items(&cfg.adblock.allowed), |m| st.set_ad_allowed(m));
+
         // Genel.
         st.set_start_with_windows(cfg.start_with_windows);
         st.set_auto_connect(cfg.auto_connect);
@@ -569,6 +650,85 @@ impl Ctx {
         st.set_dns_name(s(cfg.active_dns().display_name()));
 
         *self.config.borrow_mut() = Some(cfg);
+    }
+
+    fn apply_adblock(&self, status: &AdblockStatus) {
+        let Some(app) = self.ui() else { return };
+        let st = app.global::<AppState>();
+        st.set_ad_count(s(grouped(status.blocked, i18n::english())));
+        // Izin verilen adres listeden hemen duser (hizmet eski kayitlari tutar).
+        let allowed = engine::HostSet::new(self.config.borrow().as_ref().map(|c| c.adblock.allowed.clone()).unwrap_or_default());
+        let recent = status.recent.iter().filter(|b| !allowed.matches(&b.host)).take(ADBLOCK_RECENT);
+        let items = recent.map(|b| HostItem { key: s(b.host.as_str()), name: s(b.host.as_str()), note: s("") }).collect();
+        update(st.get_ad_recent(), items, |m| st.set_ad_recent(m));
+    }
+
+    /// Telefonda: sayac ve son engellenenler yalnizca kendi sayfasi gorunurken yenilenir.
+    fn poll_adblock(&self) {
+        let (Some(app), Some(client)) = (self.ui(), self.client()) else { return };
+        if !self.connected.get() || app.get_depth() != 2 || app.get_sub() != ADBLOCK_PAGE {
+            return;
+        }
+        client.request(Request::GetAdblock, |r| {
+            if let Response::Adblock { status } = r {
+                let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.apply_adblock(&status)));
+            }
+        });
+    }
+
+    fn watch_adblock(&self, on: bool) {
+        if on {
+            self.adblock_timer.start(TimerMode::Repeated, ADBLOCK_POLL, || with_ctx(|c| c.poll_adblock()));
+            self.poll_adblock();
+        } else {
+            self.adblock_timer.stop();
+        }
+    }
+
+    /// Reklam engelleyicinin anahtari. Telefonda ilk acilista VPN izni sorulur; acilamazsa anahtar
+    /// geri doner.
+    fn set_adblock(&self, on: bool) {
+        let (Some(app), Some(_)) = (self.ui(), self.client()) else {
+            self.toast(&t!("Motor hizmetine bağlı değil.", "Not connected to the engine service."), true);
+            return;
+        };
+        self.adblock_pending.set(self.adblock_pending.get() + 1);
+        app.global::<AppState>().set_ad_on(on);
+        #[cfg(target_os = "android")]
+        if on && !winsys::vpn_permitted() {
+            winsys::request_vpn_permission(|granted| {
+                with_ctx(|c| {
+                    if granted {
+                        c.send_adblock(true);
+                    } else {
+                        c.adblock_done(Some(&t!("Reklam engelleyici için VPN izni gerekiyor.", "The ad blocker needs VPN permission.")));
+                    }
+                })
+            });
+            return;
+        }
+        self.send_adblock(on);
+    }
+
+    fn send_adblock(&self, on: bool) {
+        let Some(client) = self.client() else { return };
+        client.request(Request::SetAdblock { on }, |r| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| match r {
+                    Response::Error { message } => c.adblock_done(Some(&message)),
+                    _ => c.adblock_done(None),
+                })
+            });
+        });
+    }
+
+    fn adblock_done(&self, error: Option<&str>) {
+        self.adblock_pending.set(self.adblock_pending.get().saturating_sub(1));
+        self.apply_engine();
+        self.poll_adblock();
+        if let Some(e) = error {
+            self.toast(e, true);
+        }
     }
 
     fn apply_learned(&self) {
@@ -634,7 +794,10 @@ impl Ctx {
         winsys::set_window_theme(&app, dark);
         // Android: durum ve gezinme cubugu simgeleri zemine gore acik/koyu.
         #[cfg(target_os = "android")]
-        winsys::set_window_theme(dark);
+        {
+            winsys::remember_theme(p.theme);
+            winsys::set_window_theme(dark);
+        }
     }
 
     // ------------------------------------------------------------ ilk calistirma
@@ -848,25 +1011,7 @@ impl Ctx {
                             if cancelled && results.is_empty() {
                                 c.toast(&t!("Hız testi durduruldu.", "Speed test stopped."), false);
                             }
-                            let best = results.iter().filter_map(|r| (r.ok == r.total).then_some(r.median_ms).flatten()).min().unwrap_or(1).max(1);
-                            let worst = results.iter().filter_map(|r| r.median_ms).max().unwrap_or(best).max(best);
-                            let items: Vec<BenchItem> = results
-                                .iter()
-                                .map(|r| {
-                                    let ok = r.ok == r.total && r.median_ms.is_some();
-                                    let ms = r.median_ms.unwrap_or(0);
-                                    let ratio = if worst == best { 1.0 } else { 1.0 - 0.8 * (ms.saturating_sub(best)) as f32 / (worst - best) as f32 };
-                                    BenchItem {
-                                        id: s(r.id.as_str()),
-                                        name: s(r.name.as_str()),
-                                        ms: ms as i32,
-                                        ok,
-                                        ratio,
-                                        note: s(if ok { format!("{ms} ms") } else { t!("hata", "error") }),
-                                    }
-                                })
-                                .collect();
-                            st.set_bench(model(items));
+                            st.set_bench(model(bench_items(&results)));
                         }
                         Response::Error { message } => c.toast(&message, true),
                         _ => {}
@@ -892,52 +1037,8 @@ impl Ctx {
                     let st = app.global::<AppState>();
                     st.set_ping_running(false);
                     match r {
-                        Response::SitePing { results, method_name, dns_name, cancelled } => {
-                            st.set_ping_context(s(t!(
-                                "{} · {} ile ölçüldü{}",
-                                "{} · measured with {}{}",
-                                method_name,
-                                dns_name,
-                                if cancelled { t!(" (durduruldu)", " (stopped)") } else { String::new() }
-                            )));
-                            let best = results.iter().filter_map(|r| (r.ok).then_some(r.total_ms).flatten()).min().unwrap_or(1).max(1);
-                            let worst = results.iter().filter_map(|r| r.total_ms).max().unwrap_or(best).max(best);
-                            let mut sorted: Vec<_> = results.iter().collect();
-                            sorted.sort_by_key(|r| (r.total_ms.is_none(), r.total_ms.unwrap_or(u32::MAX)));
-                            let items: Vec<BenchItem> = sorted
-                                .iter()
-                                .map(|r| {
-                                    let ms = r.total_ms.unwrap_or(0);
-                                    let ratio = if worst == best {
-                                        1.0
-                                    } else {
-                                        1.0 - 0.8 * (ms.saturating_sub(best)) as f32 / (worst - best) as f32
-                                    };
-                                    let note = if r.ok {
-                                        match (r.total_ms, r.dns_ms, r.http_status) {
-                                            (Some(t), Some(d), Some(code)) if code == 403 || code == 429 => {
-                                                format!("{t} ms · DNS {d} · HTTP {code}")
-                                            }
-                                            (Some(t), Some(d), _) => format!("{t} ms · DNS {d} ms"),
-                                            _ => format!("{ms} ms"),
-                                        }
-                                    } else {
-                                        match r.error.as_deref() {
-                                            Some(e) => t!("hata ({})", "error ({})", ping_error(e)),
-                                            None => t!("hata", "error"),
-                                        }
-                                    };
-                                    BenchItem {
-                                        id: s(r.id.as_str()),
-                                        name: s(r.name.as_str()),
-                                        ms: ms as i32,
-                                        ok: r.ok,
-                                        ratio,
-                                        note: s(note),
-                                    }
-                                })
-                                .collect();
-                            st.set_ping(model(items));
+                        Response::SitePing { results, cancelled, .. } => {
+                            st.set_ping(model(ping_items(&results)));
                             if cancelled {
                                 c.toast(&t!("Detaylı hız testi durduruldu.", "Detailed speed test stopped."), false);
                             }
@@ -1003,20 +1104,15 @@ impl Ctx {
         });
     }
 
-    fn add_host(&self, host: &str, excluded: bool) -> String {
+    fn add_host(&self, host: &str, list: fn(&mut AppConfig) -> &mut Vec<String>) -> String {
         let Some(name) = engine::scope::normalize(host) else {
             return t!("Geçerli bir alan adı gir (örn. site.com).", "Enter a valid domain (e.g. site.com).");
         };
-        let exists = self.config.borrow().as_ref().is_some_and(|c| {
-            let list = if excluded { &c.scope.excluded } else { &c.scope.targets };
-            list.iter().any(|h| h == &name)
-        });
+        let exists = self.config.borrow_mut().as_mut().is_some_and(|c| list(c).contains(&name));
         if exists {
             return t!("Zaten listede.", "Already in the list.");
         }
-        self.edit(move |c| {
-            if excluded { c.scope.excluded.push(name) } else { c.scope.targets.push(name) }
-        });
+        self.edit(move |c| list(c).push(name));
         String::new()
     }
 
@@ -1146,6 +1242,19 @@ fn learn_reason(reason: &str) -> String {
     }
 }
 
+/// Binlik ayracli sayi: 1.284 (Ingilizcede 1,284).
+fn grouped(n: u64, en: bool) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(if en { ',' } else { '.' });
+        }
+        out.push(d);
+    }
+    out
+}
+
 fn host_items(list: &[String]) -> Vec<HostItem> {
     list.iter().map(|h| HostItem { key: s(h.as_str()), name: s(h.as_str()), note: s("") }).collect()
 }
@@ -1255,9 +1364,15 @@ pub fn run(show_event: ShowEvent) -> Result<(), slint::PlatformError> {
         app.global::<AppState>().set_mobile(true);
         app.global::<crate::Type>().set_text(s("sans-serif"));
         app.global::<crate::Type>().set_display(s("sans-serif"));
+        winsys::announce_first_frame(app.window());
     }
 
     bind_callbacks(&app);
+    app.on_page_changed(|_, _| with_ctx(|c| c.poll_adblock()));
+    if app.global::<AppState>().get_mobile() {
+        ctx.watch_adblock(true);
+        Timer::single_shot(STARTUP_GRACE, || with_ctx(|c| c.apply_engine()));
+    }
 
     // Windows simge durumuna kucultmede (ve bazen ortulup acilinca) pencere icerigini atar;
     // Slint ise yalnizca degisen yerleri yeniden cizer. Pencere geri gelince tamami cizilsin.
@@ -1428,6 +1543,22 @@ pub fn quit_app() {
     with_ctx(|c| c.quit_now());
 }
 
+/// Android: uygulama one geldi ya da arkaya gitti; arkadayken ekrandaki sayac yenilenmez.
+#[cfg(target_os = "android")]
+pub fn set_foreground(on: bool) {
+    with_ctx(|c| c.watch_adblock(on));
+}
+
+/// Android: cizilecek yuzey hazir; ilk kare hemen cizilsin.
+#[cfg(target_os = "android")]
+pub fn surface_ready() {
+    with_ctx(|c| {
+        if let Some(app) = c.app.upgrade() {
+            app.window().request_redraw();
+        }
+    });
+}
+
 /// Android: sistemin koyu/acik gorunumu degisti; tema "Sistem"se yeniden uygulanir.
 #[cfg(target_os = "android")]
 pub fn system_theme_changed() {
@@ -1580,7 +1711,7 @@ fn bind_callbacks(app: &AppWindow) {
     });
     st.on_add_target(|h| {
         let mut out = String::new();
-        with_ctx(|c| out = c.add_host(&h, false));
+        with_ctx(|c| out = c.add_host(&h, |c| &mut c.scope.targets));
         s(out)
     });
     st.on_remove_target(|h| {
@@ -1589,12 +1720,30 @@ fn bind_callbacks(app: &AppWindow) {
     });
     st.on_add_excluded(|h| {
         let mut out = String::new();
-        with_ctx(|c| out = c.add_host(&h, true));
+        with_ctx(|c| out = c.add_host(&h, |c| &mut c.scope.excluded));
         s(out)
     });
     st.on_remove_excluded(|h| {
         let h = h.to_string();
         with_ctx(|c| c.edit(move |cfg| cfg.scope.excluded.retain(|x| x != &h)))
+    });
+    st.on_set_adblock(|on| with_ctx(|c| c.set_adblock(on)));
+    st.on_set_ad_level(|i| {
+        let level = match i {
+            0 => AdblockLevel::Low,
+            2 => AdblockLevel::Max,
+            _ => AdblockLevel::Medium,
+        };
+        with_ctx(|c| c.edit(move |cfg| cfg.adblock.level = level))
+    });
+    st.on_allow_ad(|h| {
+        with_ctx(|c| {
+            c.add_host(&h, |c| &mut c.adblock.allowed);
+        })
+    });
+    st.on_remove_ad_allowed(|h| {
+        let h = h.to_string();
+        with_ctx(|c| c.edit(move |cfg| cfg.adblock.allowed.retain(|x| x != &h)))
     });
     st.on_forget_learned(|h| {
         let host = h.to_string();
@@ -1748,6 +1897,26 @@ pub(crate) fn config_for_test(app: &AppWindow, f: impl FnOnce(&mut AppConfig)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dusuk sure kisa cubuk: hizli olan ustte ve kisa, yavas olan altta ve uzun.
+    #[test]
+    fn speed_bars_grow_with_the_time() {
+        let site = |name: &str, ms: Option<u32>| ipc::SitePingEntry {
+            id: name.into(), name: name.into(), host: name.into(), ok: ms.is_some(), dns_ms: Some(5), total_ms: ms, http_status: Some(200),
+            error: ms.is_none().then(|| "zaman aşımı".into()),
+        };
+        let items = ping_items(&[site("Kick", Some(910)), site("X", None), site("YouTube", Some(140)), site("Netflix", Some(455))]);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["YouTube", "Netflix", "Kick", "X"]);
+        assert!(items[0].ratio < items[1].ratio && items[1].ratio < items[2].ratio);
+        assert_eq!((items[2].ratio, items[2].note.as_str()), (1.0, "910 ms"));
+        assert_eq!(items.iter().map(|i| i.level).take(3).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(!items[3].ok && items[3].ratio == 0.0);
+        // Hepsi hizliysa hepsi kisa; tek bir asiri yavas site digerlerini yok etmez.
+        assert!(ping_items(&[site("a", Some(100)), site("b", Some(140))]).iter().all(|i| i.ratio <= 0.2 && i.level == 0));
+        let far = ping_items(&[site("a", Some(140)), site("b", Some(9000))]);
+        assert!(far[0].ratio > 0.08 && far[1].ratio == 1.0);
+    }
 
     #[test]
     fn parses_custom_dns_inputs() {

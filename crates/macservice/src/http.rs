@@ -36,6 +36,8 @@ impl Default for Options<'_> {
 pub struct Head {
     pub status: u16,
     pub location: Option<String>,
+    /// Govdenin sikistirmasi (yalnizca istek `Accept-Encoding` verdiyse).
+    pub encoding: Option<String>,
 }
 
 fn tls_config() -> Arc<ClientConfig> {
@@ -138,7 +140,10 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
     tls.sock.set_read_timeout(Some(deadline.left()?))?;
     tls.sock.set_write_timeout(Some(deadline.left()?))?;
 
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n");
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    if !opts.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding")) {
+        req.push_str("Accept-Encoding: identity\r\n");
+    }
     if !opts.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
         req.push_str("User-Agent: DPI-UI\r\n");
     }
@@ -151,8 +156,9 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
     let (head, first) = read_head(&mut tls)?;
     let status = head.split(' ').nth(1).and_then(|c| c.parse::<u16>().ok()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HTTP yanıtı değil"))?;
     let location = header(&head, "location").map(str::to_owned);
+    let encoding = header(&head, "content-encoding").map(str::to_ascii_lowercase);
     if opts.head_only || !(200..300).contains(&status) {
-        return Ok(Head { status, location });
+        return Ok(Head { status, location, encoding });
     }
 
     let chunked = header(&head, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
@@ -198,7 +204,7 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
         }
         sink.write_all(&body)?;
     }
-    Ok(Head { status, location })
+    Ok(Head { status, location, encoding })
 }
 
 /// "Transfer-Encoding: chunked" govdesini cozer.
@@ -218,7 +224,7 @@ fn dechunk(mut d: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Yonlendirmeleri (en fazla 5) izleyen GET. Her adimin sunucusu `allowed` olmali.
-pub fn get_following(url: &str, opts: &Options<'_>, allowed: &dyn Fn(&str) -> bool, sink: &mut dyn Write) -> Result<(), String> {
+pub fn get_following(url: &str, opts: &Options<'_>, allowed: &dyn Fn(&str) -> bool, sink: &mut dyn Write) -> Result<Head, String> {
     let mut url = url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
         let host = split_url(&url).map(|(h, _, _)| h.to_ascii_lowercase()).ok_or_else(|| "yalnızca https:// adresleri".to_owned())?;
@@ -227,7 +233,7 @@ pub fn get_following(url: &str, opts: &Options<'_>, allowed: &dyn Fn(&str) -> bo
         }
         let head = get(&url, opts, sink)?;
         match head.status {
-            200..=299 => return Ok(()),
+            200..=299 => return Ok(head),
             301 | 302 | 303 | 307 | 308 => match head.location {
                 Some(next) if next.starts_with("https://") => url = next,
                 _ => return Err(format!("HTTP {}", head.status)),

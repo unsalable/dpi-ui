@@ -2,7 +2,7 @@
 # kendiliginden kapanmali (exe'leri degisecek; kurulumdan sonra servis yeniden acar).
 # Gercek servise dokunulmaz: betik sahte bir servis pipe'i acar, arayuz GDPI3_TEST + GDPI3_PIPE
 # ile ona baglanir. Pencere testi -Window ile calisir (ekranda kisa sure pencere acilir).
-# Ornek: powershell -ExecutionPolicy Bypass -File perf\update-close-test.ps1 -Exe target\debug\GoodbyeDPI3.exe [-Window]
+# Ornek: powershell -ExecutionPolicy Bypass -File perf\update-close-test.ps1 -Exe target\debug\DPI-UI.exe [-Window]
 # Not: dosya bilerek yalnizca ASCII karakter icerir (Windows PowerShell 5.1 BOM'suz UTF-8'i yanlis okur).
 param(
     [Parameter(Mandatory = $true)] [string] $Exe,

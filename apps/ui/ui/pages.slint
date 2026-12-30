@@ -3,9 +3,9 @@
 import { Theme, Type, Metrics, Motion, Curves } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { ConnectGlyph, PowerState } from "connect.slint";
-import { Icon, Tile, Segmented, GlyphButton, FadeText, CheckMark } from "components.slint";
+import { Icon, Tile, Segmented, GlyphButton, FadeText, CheckMark, TextButton } from "components.slint";
 import { Page, NavBar, DragArea, Group, RowBase, NavRow, ToggleRow, CheckRow, PickerRow, ActionRow, FieldRow, ItemRow, EmptyRow, ValueRow } from "widgets.slint";
-import { AppState, HostItem } from "state.slint";
+import { AppState, HostItem, BenchItem } from "state.slint";
 
 // ================================================================== ana ekran
 
@@ -13,6 +13,7 @@ export component HomePage inherits Page {
     callback open-settings();
     callback open-method();
     callback open-dns();
+    callback open-adblock();
 
     VerticalLayout {
         // Ust cubuk: solda ayarlar; sagdaki pencere dugmeleri ust katmanda.
@@ -137,8 +138,19 @@ export component HomePage inherits Page {
             padding-right: Metrics.margin;
             padding-bottom: 20px;
             Group {
-                NavRow {
+                if AppState.mobile: NavRow {
                     first: true;
+                    icon: Icons.fill-shield;
+                    tint: Theme.red;
+                    title: @tr("Reklam engelleyici");
+                    value: AppState.ad-on ? @tr("Açık") : @tr("Kapalı");
+                    clicked => {
+                        root.open-adblock();
+                    }
+                }
+
+                NavRow {
+                    first: !AppState.mobile;
                     icon: Icons.fill-bolt;
                     tint: Theme.orange;
                     title: @tr("Yöntem");
@@ -219,7 +231,7 @@ export component SettingsMenu inherits Page {
                 }
 
                 NavRow {
-                    last: true;
+                    last: !AppState.mobile;
                     icon: Icons.line-list;
                     filled: false;
                     tint: Theme.teal;
@@ -227,6 +239,17 @@ export component SettingsMenu inherits Page {
                     value: AppState.scope-mode == 0 ? @tr("Akıllı liste") : @tr("Tüm trafik");
                     clicked => {
                         root.open(3);
+                    }
+                }
+
+                if AppState.mobile: NavRow {
+                    last: true;
+                    icon: Icons.fill-shield;
+                    tint: Theme.red;
+                    title: @tr("Reklam engelleyici");
+                    value: AppState.ad-on ? @tr("Açık") : @tr("Kapalı");
+                    clicked => {
+                        root.open(7);
                     }
                 }
             }
@@ -237,11 +260,6 @@ export component SettingsMenu inherits Page {
                     icon: Icons.fill-gear;
                     tint: Theme.gray;
                     title: @tr("Genel");
-                    value: AppState.mac
-                        ? (AppState.tray-at-login ? @tr("Mac açılınca başlar") : @tr("Elle başlar"))
-                        : AppState.mobile
-                        ? (AppState.tray-at-login ? @tr("Telefon açılınca başlar") : @tr("Elle başlar"))
-                        : (AppState.start-with-windows ? @tr("Windows ile başlar") : @tr("Elle başlar"));
                     clicked => {
                         root.open(4);
                     }
@@ -341,90 +359,107 @@ component MeasurementRow inherits RowBase {
     }
 }
 
-// Group.footer uzun sarmalamada sonraki basliga binebiliyor; alt bilgi ayri Text.
-export component DetailedPingGroup inherits VerticalLayout {
-    spacing: 7px;
+// Hiz testinin bir satiri: ad ve sure ustte, altta sureyle uzayan cubuk (kisa = hizli). Cubuk
+// sonuc gelince sifirdan dolar; satirlar sirayla.
+component SpeedRow inherits RowBase {
+    in property <BenchItem> item;
+    in property <int> order;
+    /// DNS testinde: "Kullan" dugmesi, secili sunucuda onay isareti.
+    in property <bool> usable;
+    in property <bool> current;
+    callback use();
+    interactive: false;
+    pad-v: 11px;
+    pad-right: root.usable ? 8px : 16px;
+    accessible-role: list-item;
+    accessible-label: root.item.name;
+    accessible-description: root.item.note;
 
-    Group {
-        header: @tr("DETAYLI HIZ TESTİ");
+    property <bool> shown;
+    property <float> filled: root.shown && root.item.ok ? root.item.ratio : 0;
+    animate filled { duration: 620ms * Motion.scale; delay: root.order * 40ms * Motion.scale; easing: Curves.out; }
+    property <float> first-read;
+    init => {
+        // Hic okunmamis bir deger canlandirilmaz: once bos hali okunur, sonra doldurulur.
+        self.first-read = self.filled;
+        self.shown = true;
+    }
 
-        MeasurementRow {
-            last: AppState.ping.length == 0;
-            start-text: AppState.ping.length == 0 ? @tr("Siteleri ölç") : @tr("Yeniden ölç");
-            running: AppState.ping-running;
-            start => {
-                AppState.run-ping();
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.item.name;
+                color: Theme.label;
+                font-size: Type.body;
+                horizontal-stretch: 1;
+                overflow: elide;
             }
-            cancel => {
-                AppState.cancel-ping();
+
+            Text {
+                text: root.item.note;
+                color: root.item.ok ? Theme.secondary : Theme.red;
+                font-size: Type.callout;
+                vertical-alignment: center;
             }
         }
 
-        for item[i] in AppState.ping: Rectangle {
-            min-height: Metrics.row;
-            HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 16px;
-                spacing: 10px;
-                Text {
-                    text: item.name;
-                    color: Theme.label;
-                    font-size: Type.callout;
-                    width: 92px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    Rectangle {
-                        height: 6px;
-                        border-radius: 3px;
-                        background: Theme.fill;
-                        Rectangle {
-                            x: 0;
-                            width: parent.width * (item.ok ? max(0.06, item.ratio) : 1.0);
-                            height: parent.height;
-                            border-radius: 3px;
-                            background: !item.ok ? Theme.red.with-alpha(0.5) : i == 0 ? Theme.green : Theme.blue;
-                            animate width { duration: 520ms * Motion.scale; easing: Curves.out; }
-                        }
-                    }
-                }
-
-                Text {
-                    text: item.note;
-                    color: item.ok ? Theme.secondary : Theme.red;
-                    font-size: Type.footnote;
-                    width: 118px;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-
-            if i < AppState.ping.length - 1: Rectangle {
-                x: 16px;
-                y: parent.height - 1phx;
-                width: parent.width - 16px;
-                height: 1phx;
-                background: Theme.separator;
+        Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.fill;
+            Rectangle {
+                x: 0;
+                width: root.filled <= 0 ? 0px : max(4px, parent.width * root.filled);
+                height: parent.height;
+                border-radius: 2px;
+                background: root.item.level == 0 ? Theme.green : root.item.level == 1 ? Theme.orange : Theme.red;
             }
         }
     }
 
-    HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        Text {
-            text: AppState.ping-context != ""
-                ? AppState.ping-context
-                : @tr("Seçili DNS ile YouTube, Google, Netflix, Prime Video, TikTok, Instagram, Steam, Kick, Spotify ve X'e erişim süresi ölçülür. Motor bağlıysa kapsamdaki sitelere o anki yöntem uygulanır.");
-            color: Theme.secondary;
-            font-size: Type.footnote;
-            wrap: word-wrap;
+    if root.usable: VerticalLayout {
+        alignment: center;
+        width: 64px;
+        if root.current: HorizontalLayout {
+            alignment: center;
+            CheckMark {
+                on: true;
+            }
         }
+        if !root.current: TextButton {
+            text: @tr("Kullan");
+            enabled: root.item.ok;
+            font-size: Type.callout;
+            clicked => {
+                root.use();
+            }
+        }
+    }
+}
+
+export component DetailedPingGroup inherits Group {
+    header: @tr("DETAYLI HIZ TESTİ");
+
+    MeasurementRow {
+        last: AppState.ping.length == 0;
+        start-text: AppState.ping.length == 0 ? @tr("Siteleri ölç") : @tr("Yeniden ölç");
+        running: AppState.ping-running;
+        start => {
+            AppState.run-ping();
+        }
+        cancel => {
+            AppState.cancel-ping();
+        }
+    }
+
+    for item[i] in AppState.ping: SpeedRow {
+        order: i;
+        last: i == AppState.ping.length - 1;
+        item: item;
     }
 }
 
@@ -438,7 +473,6 @@ export component MethodPage inherits SubPage {
     property <bool> show-more: root.more-open || root.picked-in-more;
 
     Group {
-        footer: @tr("Discord, Roblox ve Wattpad gibi engelli siteleri her yöntemle dener; en çok siteyi açanı seçer.");
         if !AppState.proxy-engine: PickerRow {
             first: true;
             title: @tr("İnternet sağlayıcı");
@@ -459,16 +493,13 @@ export component MethodPage inherits SubPage {
         }
     }
 
-    // Saglayicinin yontemleri oneri sirasiyla; yalnizca secili satir ne yaptigini anlatir.
+    // Saglayicinin yontemleri oneri sirasiyla.
     Group {
         header: AppState.method-header;
-        footer: @tr("Bir site açılmazsa sıradaki yöntemi dene.");
         for option[index] in AppState.methods-main: CheckRow {
             first: index == 0;
             last: index == AppState.methods-main.length - 1;
             title: option.title;
-            subtitle: option.subtitle;
-            subtitle-shown: index == AppState.method-index;
             badge: option.badge;
             selected: index == AppState.method-index;
             clicked => {
@@ -493,8 +524,6 @@ export component MethodPage inherits SubPage {
                     // Kapaliyken (ya da kapanirken) gorunmeyen satirlar tiklanmaz.
                     interactive: root.show-more;
                     title: option.title;
-                    subtitle: option.subtitle;
-                    subtitle-shown: AppState.methods-main.length + index == AppState.method-index;
                     badge: option.badge;
                     selected: AppState.methods-main.length + index == AppState.method-index;
                     clicked => {
@@ -527,7 +556,7 @@ export component DnsPage inherits SubPage {
     property <string> custom-bootstrap;
 
     VerticalLayout {
-        spacing: 7px;
+        spacing: AppState.dns-mode == 2 && AppState.dns-standard-port ? 7px : 0px;
         Segmented {
             options: [@tr("Kapalı"), @tr("Şifreli"), @tr("Yönlendirme")];
             current-index: AppState.dns-mode;
@@ -540,13 +569,10 @@ export component DnsPage inherits SubPage {
             padding-left: 16px;
             padding-right: 16px;
             Text {
-                text: AppState.dns-mode == 0
-                    ? @tr("Sistem DNS'i kullanılır.")
-                    : AppState.dns-mode == 1
-                    ? @tr("Sorgular şifreli gider; sağlayıcın göremez.")
-                    : AppState.dns-standard-port
-                    ? @tr("Sorgular şifresiz ve standart porttan gider; ağın bazı siteleri engelleyebilir. Şifreli daha güvenilirdir.")
-                    : @tr("Sorgular sunucunun farklı bir portuna yönlendirilir.");
+                // Yalnizca uyari: bu secimle bazi siteler acilmayabilir.
+                property <bool> shown: AppState.dns-mode == 2 && AppState.dns-standard-port;
+                height: self.shown ? self.preferred-height : 0px;
+                text: self.shown ? @tr("Bu sunucu bazı ağlarda çalışmayabilir. Şifreli daha güvenilirdir.") : "";
                 color: Theme.secondary;
                 font-size: Type.footnote;
                 wrap: word-wrap;
@@ -571,7 +597,6 @@ export component DnsPage inherits SubPage {
 
     if AppState.dns-mode == 1 || AppState.bench-running: Group {
         header: @tr("HIZ TESTİ");
-        footer: @tr("Her sağlayıcının başlangıç IP'lerine şifreli sorgu gider (DoH 443, DoT 853): discord.com, google.com, youtube.com, wikipedia.org, github.com.");
         MeasurementRow {
             last: AppState.bench.length == 0;
             start-text: AppState.bench.length == 0 ? @tr("Hızları ölç") : @tr("Yeniden ölç");
@@ -584,81 +609,14 @@ export component DnsPage inherits SubPage {
             }
         }
 
-        for item[i] in AppState.bench: Rectangle {
-            min-height: Metrics.row;
-            HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 8px;
-                spacing: 10px;
-                Text {
-                    text: item.name;
-                    color: Theme.label;
-                    font-size: Type.callout;
-                    width: 92px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    Rectangle {
-                        height: 6px;
-                        border-radius: 3px;
-                        background: Theme.fill;
-                        Rectangle {
-                            x: 0;
-                            width: parent.width * (item.ok ? max(0.06, item.ratio) : 1.0);
-                            height: parent.height;
-                            border-radius: 3px;
-                            background: !item.ok ? Theme.red.with-alpha(0.5) : i == 0 ? Theme.green : Theme.blue;
-                            animate width { duration: 520ms * Motion.scale; easing: Curves.out; }
-                        }
-                    }
-                }
-
-                Text {
-                    text: item.note;
-                    color: item.ok ? Theme.secondary : Theme.red;
-                    font-size: Type.footnote;
-                    width: 50px;
-                    horizontal-alignment: right;
-                    vertical-alignment: center;
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    use-btn := Rectangle {
-                        width: use-label.preferred-width + 14px;
-                        height: 28px;
-                        border-radius: 7px;
-                        background: use-ta.has-hover ? Theme.fill.with-alpha(0.6) : transparent;
-                        use-label := Text {
-                            text: @tr("Kullan");
-                            color: item.ok ? Theme.blue : Theme.tertiary;
-                            font-size: Type.callout;
-                            font-weight: 500;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        use-ta := TouchArea {
-                            enabled: item.ok;
-                            mouse-cursor: pointer;
-                            clicked => {
-                                AppState.use-bench(item.id);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if i < AppState.bench.length - 1: Rectangle {
-                x: 16px;
-                y: parent.height - 1phx;
-                width: parent.width - 16px;
-                height: 1phx;
-                background: Theme.separator;
+        for item[i] in AppState.bench: SpeedRow {
+            order: i;
+            last: i == AppState.bench.length - 1;
+            item: item;
+            usable: true;
+            current: AppState.dns-providers[AppState.dns-index].id == item.id;
+            use => {
+                AppState.use-bench(item.id);
             }
         }
     }
@@ -667,7 +625,7 @@ export component DnsPage inherits SubPage {
 
     if AppState.dns-mode != 0: Group {
         header: @tr("ÖZEL SUNUCU EKLE");
-        footer: root.custom-error != "" ? root.custom-error : @tr("IP, IP:port ya da https:// / tls:// adresi.");
+        footer: root.custom-error;
         footer-error: root.custom-error != "";
         FieldRow {
             first: true;
@@ -679,7 +637,7 @@ export component DnsPage inherits SubPage {
         }
 
         FieldRow {
-            placeholder: @tr("Adres");
+            placeholder: @tr("IP, https:// ya da tls:// adresi");
             text <=> root.custom-address;
             edited => {
                 root.custom-error = "";
@@ -750,12 +708,11 @@ export component DnsPage inherits SubPage {
 component HostGroup inherits Group {
     in property <string> placeholder;
     in property <[HostItem]> items;
-    in property <string> hint;
     callback add(string) -> string;
     callback remove(string);
     property <string> error;
     property <string> draft;
-    footer: root.error != "" ? root.error : root.hint;
+    footer: root.error;
     footer-error: root.error != "";
 
     FieldRow {
@@ -788,27 +745,11 @@ component HostGroup inherits Group {
 export component SitesPage inherits SubPage {
     title: @tr("Siteler");
 
-    VerticalLayout {
-        spacing: 7px;
-        Segmented {
-            options: [@tr("Akıllı liste"), @tr("Tüm trafik")];
-            current-index: AppState.scope-mode;
-            selected(index) => {
-                AppState.set-scope-mode(index);
-            }
-        }
-
-        HorizontalLayout {
-            padding-left: 16px;
-            padding-right: 16px;
-            Text {
-                text: AppState.scope-mode == 0
-                    ? @tr("Yalnızca engelli sitelere uygulanır.")
-                    : @tr("Tüm HTTPS bağlantılarına uygulanır.");
-                color: Theme.secondary;
-                font-size: Type.footnote;
-                wrap: word-wrap;
-            }
+    Segmented {
+        options: [@tr("Akıllı liste"), @tr("Tüm trafik")];
+        current-index: AppState.scope-mode;
+        selected(index) => {
+            AppState.set-scope-mode(index);
         }
     }
 
@@ -886,6 +827,132 @@ export component SitesPage inherits SubPage {
         remove(host) => {
             AppState.remove-excluded(host);
         }
+    }
+}
+
+// ================================================================== reklam engelleyici
+
+// Son engellenen adres ve izin verme dugmesi.
+component BlockedRow inherits RowBase {
+    in property <string> name;
+    callback allow();
+    interactive: false;
+    pad-right: 8px;
+    gap: 8px;
+
+    Text {
+        text: root.name;
+        color: Theme.label;
+        font-size: Type.callout;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        overflow: elide;
+    }
+
+    VerticalLayout {
+        alignment: center;
+        TextButton {
+            text: @tr("İzin ver");
+            font-size: Type.callout;
+            clicked => {
+                root.allow();
+            }
+        }
+    }
+}
+
+export component AdBlockPage inherits SubPage {
+    title: @tr("Reklam engelleyici");
+
+    Group {
+        ToggleRow {
+            first: true;
+            last: true;
+            title: @tr("Reklam engelleyici");
+            checked: AppState.ad-on;
+            toggled(v) => {
+                AppState.set-adblock(v);
+            }
+        }
+    }
+
+    // Kapaliyken soluk durur ve dokunulmaz.
+    Rectangle {
+        opacity: AppState.ad-on ? 1 : 0.4;
+        animate opacity { duration: Motion.base; easing: ease-out; }
+
+        VerticalLayout {
+            spacing: 26px;
+            alignment: start;
+
+            Group {
+                header: @tr("KORUMA SEVİYESİ");
+                CheckRow {
+                    first: true;
+                    title: @tr("Az");
+                    subtitle: @tr("Reklamlar");
+                    selected: AppState.ad-level == 0;
+                    clicked => {
+                        AppState.set-ad-level(0);
+                    }
+                }
+
+                CheckRow {
+                    title: @tr("Orta");
+                    subtitle: @tr("Reklamlar, izleyiciler ve zararlı siteler");
+                    selected: AppState.ad-level == 1;
+                    clicked => {
+                        AppState.set-ad-level(1);
+                    }
+                }
+
+                CheckRow {
+                    last: true;
+                    title: @tr("Maksimum");
+                    subtitle: @tr("Hepsi, çerez pencereleri ve güvensiz site uyarısı");
+                    selected: AppState.ad-level == 2;
+                    clicked => {
+                        AppState.set-ad-level(2);
+                    }
+                }
+            }
+
+            Group {
+                ValueRow {
+                    first: true;
+                    last: true;
+                    title: @tr("Engellenen");
+                    value: AppState.ad-count;
+                }
+            }
+
+            if AppState.ad-recent.length > 0: Group {
+                header: @tr("SON ENGELLENENLER");
+                for item[i] in AppState.ad-recent: BlockedRow {
+                    first: i == 0;
+                    last: i == AppState.ad-recent.length - 1;
+                    name: item.name;
+                    allow => {
+                        AppState.allow-ad(item.key);
+                    }
+                }
+            }
+
+            if AppState.ad-allowed.length > 0: Group {
+                header: @tr("İZİN VERİLENLER");
+                for item[i] in AppState.ad-allowed: ItemRow {
+                    first: i == 0;
+                    last: i == AppState.ad-allowed.length - 1;
+                    name: item.name;
+                    remove => {
+                        AppState.remove-ad-allowed(item.key);
+                    }
+                }
+            }
+        }
+
+        // Dokunuslari tutar; sayfa yine kaydirilabilir.
+        if !AppState.ad-on: TouchArea { }
     }
 }
 
@@ -1058,6 +1125,16 @@ component ThemePreview inherits VerticalLayout {
         color: Theme.label;
         font-size: Type.callout;
         horizontal-alignment: center;
+
+        // Yaziya ve ustundeki/altindaki bosluga basmak da secer.
+        TouchArea {
+            y: -8px;
+            height: parent.height + 16px;
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
     }
 
     HorizontalLayout {
@@ -1158,7 +1235,6 @@ export component AppearancePage inherits SubPage {
         CheckRow {
             first: true;
             title: @tr("Sistem");
-            subtitle: AppState.mac ? @tr("Mac'in dilini kullanır") : AppState.mobile ? @tr("Telefonun dilini kullanır") : @tr("Windows'un dilini kullanır");
             selected: AppState.language-index == 0;
             clicked => {
                 AppState.select-language(0);
@@ -1284,15 +1360,23 @@ export component AboutPage inherits SubPage {
     }
 
     Group {
-        footer: @tr("MIT lisanslı açık kaynak yazılım.");
         ValueRow {
             first: true;
-            last: true;
             title: @tr("Kaynak kodu");
             value: "GitHub";
             link: true;
             clicked => {
                 AppState.open-url("https://github.com/unsalable/dpi-ui");
+            }
+        }
+
+        ValueRow {
+            last: true;
+            title: @tr("Destek ol");
+            value: "Buy Me a Coffee";
+            link: true;
+            clicked => {
+                AppState.open-url("https://buymeacoffee.com/unsalable");
             }
         }
     }

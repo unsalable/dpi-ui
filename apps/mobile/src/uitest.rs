@@ -76,6 +76,18 @@ impl Harness {
         }
     }
 
+    /// Pencere gecici olarak baska boyuttayken zamani ilerletir.
+    fn advance_small(&mut self, width: usize, height: usize, ms: u64) {
+        let mut pixels = vec![Rgb8Pixel::default(); width * height];
+        for _ in 0..ms / 16 {
+            self.now_ms.set(self.now_ms.get() + 16);
+            slint::platform::update_timers_and_animations();
+            self.window.draw_if_needed(|r| {
+                r.render(&mut pixels, width);
+            });
+        }
+    }
+
     pub fn tap(&mut self, x: f32, y: f32) {
         let position = LogicalPosition::new(x, y);
         self.window.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
@@ -155,12 +167,16 @@ fn sample(app: &AppWindow) {
     st.set_method_header("ÖNERİLEN".into());
     st.set_method_index(0);
     st.set_dns_providers(model(vec![
-        choice("cloudflare", "Cloudflare", "Hızlı, kayıt tutmaz", ""),
-        choice("google", "Google", "Yaygın ve kararlı", ""),
+        choice("cloudflare", "Cloudflare", "", ""),
+        choice("google", "Google", "", ""),
         choice("quad9", "Quad9", "Zararlı siteleri engeller", ""),
         choice("adguard", "AdGuard", "Reklamları engeller", ""),
     ]));
     st.set_dns_index(0);
+    st.set_ad_count("1.284".into());
+    let host = |h: &str| crate::HostItem { key: h.into(), name: h.into(), note: "".into() };
+    st.set_ad_recent(model(vec![host("googleads.g.doubleclick.net"), host("config.unityads.unity3d.com"), host("an.facebook.com")]));
+    st.set_ad_allowed(model(vec![host("criteo.com")]));
 }
 
 /// Sayfa basliklari ve satirlar sistem cubuklarinin arasinda: ust cubugun altinda zemin rengi,
@@ -238,7 +254,7 @@ fn back_key_first_leaves_the_text_field() {
     h.app.set_depth(2);
     h.advance(600);
     // Siteler: "KENDI SITELERIM" alani.
-    h.tap(150.0, 266.0);
+    h.tap(150.0, 242.0);
     h.back();
     assert_eq!(h.page(), (2, 3), "ilk geri yalnizca klavyeyi kapatir");
     h.back();
@@ -258,13 +274,150 @@ fn every_page_renders_on_the_phone() {
         h.app.set_depth(1);
         h.advance(600);
         h.shot(&format!("mobil-{mode}-1-ayarlar"));
-        for (sub, name) in [(1, "yontem"), (2, "dns"), (3, "siteler"), (4, "genel"), (5, "gorunum"), (6, "hakkinda")] {
+        for (sub, name) in [(1, "yontem"), (2, "dns"), (3, "siteler"), (4, "genel"), (5, "gorunum"), (6, "hakkinda"), (7, "reklam")] {
             h.app.set_sub(sub);
             h.app.set_depth(2);
             h.advance(600);
             h.shot(&format!("mobil-{mode}-2-{sub}-{name}"));
         }
     }
+}
+
+/// Reklam engelleyicinin sayfasi: ustteki anahtar acar/kapatir; kapaliyken alt taraf soluktur ve
+/// dokunulmaz, acikken "Izin ver" ve tur anahtarlari calisir.
+#[test]
+fn adblock_page_works_only_while_switched_on() {
+    let mut h = Harness::new(1.0);
+    let st = h.app.global::<AppState>();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    st.on_set_adblock({
+        let (log, weak) = (log.clone(), h.app.as_weak());
+        move |on| {
+            log.borrow_mut().push(format!("anahtar {on}"));
+            weak.unwrap().global::<AppState>().set_ad_on(on);
+        }
+    });
+    st.on_set_ad_level({
+        let log = log.clone();
+        move |level| log.borrow_mut().push(format!("seviye {level}"))
+    });
+    st.on_allow_ad({
+        let log = log.clone();
+        move |x| log.borrow_mut().push(format!("izin {x}"))
+    });
+    // Ana ekrandaki satir: Reklam engelleyici, Yontem, DNS (3 x 44).
+    let group_top = H - BOTTOM - 20.0 - 3.0 * 44.0;
+    h.tap(W / 2.0, group_top + 22.0);
+    assert_eq!(h.page(), (2, 7));
+    h.shot("mobil-reklam-kapali");
+    // Anahtarin altindaki her yere dokun: kapaliyken hicbiri calismamali.
+    let sweep = |h: &mut Harness| {
+        let mut y = TOP + 120.0;
+        while y < H - BOTTOM {
+            h.tap(W - 45.0, y);
+            y += 22.0;
+        }
+    };
+    sweep(&mut h);
+    assert!(log.borrow().is_empty(), "kapaliyken: {:?}", log.borrow());
+
+    h.tap(W / 2.0, TOP + 52.0 + 28.0);
+    assert_eq!(log.borrow().as_slice(), ["anahtar true"]);
+    h.shot("mobil-reklam-acik");
+    sweep(&mut h);
+    let got = log.borrow().clone();
+    assert!(got.iter().any(|l| l == "izin googleads.g.doubleclick.net") && got.iter().any(|l| l == "seviye 2"), "{got:?}");
+    h.back();
+    assert_eq!(h.page().0, 0, "ana ekrandan acilan sayfa ana ekrana doner");
+    h.shot("mobil-ana-reklam-acik");
+}
+
+/// Anahtar acilirken de kapanirken de dugme parmak kalkar kalkmaz kaymaya baslar. (Acilirken,
+/// basinca genisleyen dugme eski boyuna donene kadar yerinde bekliyordu.)
+#[test]
+fn switch_knob_moves_right_after_release() {
+    let mut h = Harness::new(1.0);
+    let weak = h.app.as_weak();
+    h.app.global::<AppState>().on_set_adblock(move |on| weak.unwrap().global::<AppState>().set_ad_on(on));
+    h.app.set_sub(7);
+    h.app.set_depth(2);
+    h.advance(700);
+    let y = TOP + 52.0 + 31.0;
+    // Beyaz dugmenin sol kenari.
+    let knob = |h: &mut Harness| (330..W as i32 - 16).find(|x| {
+        let p = h.pixel(*x as f32, y);
+        p.0 > 235 && p.1 > 235 && p.2 > 235
+    });
+    let (off, on) = (338, 356);
+    for (from, to) in [(off, on), (on, off), (off, on)] {
+        assert_eq!(knob(&mut h), Some(from));
+        let position = LogicalPosition::new(W - 40.0, y);
+        h.window.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        h.advance(120);
+        h.window.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        h.window.dispatch_event(WindowEvent::PointerExited);
+        h.advance(96);
+        let x = knob(&mut h).unwrap();
+        assert!((x - from).abs() >= 8, "{from} -> {to}: 96 ms sonra hala {x}");
+        h.advance(400);
+        assert_eq!(knob(&mut h), Some(to));
+    }
+}
+
+/// Ilk acilis: Android pencerenin gercek boyutunu biraz sonra verir. Boyut gelince ekran hemen yerine
+/// oturur; ne sayfa, ne gizli bildirim hapi, ne de kenarda bekleyen sayfalar kayarak yerine gider.
+#[test]
+fn nothing_slides_when_the_window_gets_its_size() {
+    let mut h = Harness::new(1.0);
+    let settled = h.pixels.clone();
+    for (w, height) in [(W, H * 0.5), (W * 0.6, H), (W * 0.7, H * 0.6)] {
+        h.window.set_size(PhysicalSize::new(w as u32, height as u32));
+        h.advance_small(w as usize, height as usize, 600);
+        h.window.set_size(PhysicalSize::new(h.width, h.height));
+        for frame in 0..40 {
+            h.advance(16);
+            let moved = h.pixels.iter().zip(&settled).filter(|(a, b)| a != b).count();
+            assert_eq!(moved, 0, "{w}x{height}: {frame}. karede ekran hala oynuyor ({moved} piksel)");
+        }
+    }
+}
+
+/// Tema seceneginin resmine, yazisina ve yuvarlagina basmak ayni sekilde secer; arada olu yer yok.
+#[test]
+fn theme_choice_has_no_dead_zone() {
+    let mut h = Harness::new(1.0);
+    let picked = std::rc::Rc::new(std::cell::Cell::new(-1));
+    let last = picked.clone();
+    h.app.global::<AppState>().on_select_theme(move |i| last.set(i));
+    h.app.set_depth(2);
+    h.app.set_sub(5);
+    h.advance(600);
+    // Resmin ust kenarindan (132) yuvarlagin alt kenarina (299) kadar.
+    for y in (134..=298).step_by(4) {
+        picked.set(-1);
+        h.tap(332.0, y as f32);
+        assert_eq!(picked.get(), 1, "y={y} secmiyor");
+    }
+}
+
+/// Bildirim hapi yine alttan yukselir, durur ve asagi inerek kaybolur.
+#[test]
+fn toast_still_rises_from_the_bottom() {
+    let mut h = Harness::new(1.0);
+    let empty = h.pixels.clone();
+    let top = |h: &Harness| (0..h.height as usize).find(|y| {
+        let row = y * h.width as usize;
+        h.pixels[row..row + h.width as usize] != empty[row..row + h.width as usize]
+    });
+    h.app.global::<AppState>().set_toast("Bir bildirim".into());
+    h.app.global::<AppState>().set_toast_serial(1);
+    h.advance(64);
+    let early = top(&h).expect("yukselmeye baslamali");
+    h.advance(800);
+    let rest = top(&h).unwrap();
+    assert!(early > rest + 8, "alttan yukselmeli: {early} -> {rest}");
+    h.advance(4200);
+    assert_eq!(top(&h), None, "kaybolmali");
 }
 
 // ---------------------------------------------------------------- en kucuk PNG yazici

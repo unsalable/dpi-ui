@@ -43,9 +43,15 @@ fn android_main(app: slint::android::AndroidApp) {
     // (android_main) bekler. Pencere motora baglanana kadar kendisi yeniden dener.
     let _ = std::thread::Builder::new().name("motor-baslat".into()).spawn(engine_host::start_and_auto_connect);
     let listener = |event: &PollEvent<'_>| {
-        // Sistem koyu/acik gorunume gecti (etkinlik yeniden kurulmaz: manifest uiMode).
-        if let PollEvent::Main(MainEvent::ConfigChanged { .. }) = event {
-            window::system_theme_changed();
+        match event {
+            // Sistem koyu/acik gorunume gecti (etkinlik yeniden kurulmaz: manifest uiMode).
+            PollEvent::Main(MainEvent::ConfigChanged { .. }) => window::system_theme_changed(),
+            // Slint ilk cizim istegini yuzey gelmeden harcar; yuzey gelince yeniden istenmezse ilk kare
+            // Android "ciz" diyene, yani acilis logosu kalkana kadar cizilmez.
+            PollEvent::Main(MainEvent::InitWindow { .. }) => window::surface_ready(),
+            PollEvent::Main(MainEvent::Start) => window::set_foreground(true),
+            PollEvent::Main(MainEvent::Stop) => window::set_foreground(false),
+            _ => {}
         }
     };
     if let Err(e) = slint::android::init_with_event_listener(app, listener) {

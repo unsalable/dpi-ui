@@ -2,7 +2,7 @@
 //! ilerletilir; boylece animasyon kareleri ve tiklamalar her seferinde ayni sonucu verir.
 //! `GDPI3_SHOTS=<klasor>` verilirse ekran goruntuleri PNG olarak yazilir.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -269,14 +269,13 @@ mod tests {
         h.app.set_depth(2);
         h.app.set_sub(1);
         h.advance(600);
-        h.click(200.0, 530.0);
+        h.click(200.0, 442.0);
         h.advance(500);
         assert_eq!(picked.get(), -1, "daha goster satiri yontem secmemeli");
-        h.click(200.0, 530.0 + 44.0 * 2.0);
+        h.click(200.0, 442.0 + 44.0 * 2.0);
         assert_eq!(picked.get(), 6, "acilan listenin ucuncu satiri (MD5 + TTL 3) secilmeli");
         h.advance(500);
-        // Secim asagidaki listeye gecince ustteki aciklama kapanir; ikinci satir yukari kayar.
-        h.click(200.0, 298.0);
+        h.click(200.0, 261.0);
         assert_eq!(picked.get(), 1, "ustteki ikinci satir (Sahte TTL 4) secilmeli");
     }
 
@@ -312,19 +311,59 @@ mod tests {
         h.app.set_depth(2);
         h.app.set_sub(1);
         h.advance(600);
-        h.click(200.0, 530.0); // Diger yontemleri ac.
+        h.click(200.0, 442.0); // Diger yontemleri ac.
         h.advance(500);
         h.scroll(200.0, 400.0, -3000.0);
-        // En altta son kart ve aciklamasi var.
+        // En altta son kart var.
         h.state().set_find_running(true);
-        h.click(80.0, 530.0);
+        h.click(80.0, 590.0);
         assert_eq!(starts.get(), 0);
         h.state().set_find_running(false);
-        h.click(80.0, 530.0);
+        h.click(80.0, 590.0);
         assert_eq!(starts.get(), 1);
         h.state().set_ping_running(true);
-        h.click(80.0, 530.0);
+        h.click(80.0, 590.0);
         assert_eq!((starts.get(), stops.get()), (1, 1));
+    }
+
+    /// Sonuc gelince cubuklar sifirdan dolar (bir anda belirmez) ve sureyle uzar.
+    #[test]
+    fn speed_bars_fill_up_to_their_time() {
+        use slint::{ModelRc, VecModel};
+        let mut h = Harness::new(1.0);
+        gallery::sample(&h, EngineState::Off);
+        h.app.set_depth(2);
+        h.app.set_sub(4);
+        h.advance(600);
+        let site = |name: &str, ms: u32| shared::ipc::SitePingEntry { id: name.into(), name: name.into(), host: name.into(), ok: true, dns_ms: None, total_ms: Some(ms), http_status: None, error: None };
+        let measure = |h: &Harness| h.state().set_ping(ModelRc::new(VecModel::from(crate::window::ping_items(&[site("Kick", 900), site("YouTube", 150), site("Netflix", 450)]))));
+        measure(&h);
+        h.advance(16);
+        h.scroll(200.0, 400.0, -3000.0);
+        h.advance(600);
+        // "Yeniden olc": satirlar gorunurken yeni sonuc gelir.
+        measure(&h);
+        h.advance(64);
+        // Cubugun boyu: renkli piksellerin sayisi (sagdaki anahtarlar haric); yukaridan asagi.
+        let bars = |h: &mut Harness| -> Vec<usize> {
+            let mut out: Vec<usize> = Vec::new();
+            let mut inside = false;
+            for y in 60..630 {
+                let n = (32..300).filter(|x| { let (r, g, b) = h.pixel(*x as f32, y as f32); r.max(g) > 200 && b < 100 }).count();
+                if n > 8 && !inside {
+                    out.push(n);
+                }
+                inside = n > 8;
+            }
+            out
+        };
+        let early = bars(&mut h);
+        h.advance(1200);
+        let full = bars(&mut h);
+        assert_eq!(full.len(), 3, "{full:?}");
+        assert!(full[0] < full[1] && full[1] < full[2] && full[2] > 260, "hizli kisa, yavas uzun: {full:?}");
+        assert!(early.iter().sum::<usize>() < full.iter().sum::<usize>() / 2, "sifirdan dolmali: {early:?} -> {full:?}");
+        h.shot("speed-sites");
     }
 
     #[test]
@@ -346,7 +385,7 @@ mod tests {
         h.app.set_depth(2);
         h.app.set_sub(2);
         h.advance(600);
-        let (dns_y, sites_y) = (288.0, 436.0);
+        let (dns_y, sites_y) = (267.0, 360.0);
         h.click(80.0, dns_y);
         assert_eq!(bench.get(), 1);
         h.state().set_bench_running(true);
@@ -371,29 +410,28 @@ mod tests {
         h.app.set_sub(2);
         h.advance(600);
         h.frame();
-        // DNS listesi: Cloudflare (satir merkezi y=189) secili; isaretin sag ucu (366, y-4).
+        // DNS listesi: Cloudflare (satir merkezi y=168, satirlar 57 px) secili; isaretin sag ucu (366, y-4).
         let blue = |h: &mut Harness, y: f32| {
             let (r, g, b) = h.pixel(366.0, y - 4.0);
             b > 180 && r < 120 && g > 90
         };
-        assert!(blue(&mut h, 189.0) && !blue(&mut h, 242.0));
+        assert!(blue(&mut h, 168.0) && !blue(&mut h, 225.0));
         h.state().set_dns_index(1);
         let mut drawn_at = None;
         for step in 0..30 {
             h.advance(16);
             h.frame();
-            if drawn_at.is_none() && blue(&mut h, 242.0) {
+            if drawn_at.is_none() && blue(&mut h, 225.0) {
                 drawn_at = Some(step * 16 + 16);
             }
         }
         let at = drawn_at.expect("yeni satirda isaret cizilmeli");
         assert!(at >= 120, "isaret cizilerek gelmeli, {at} ms'de tamamlandi (aninda olmamali)");
-        assert!(!blue(&mut h, 189.0), "eski satirdaki isaret kaybolmali");
+        assert!(!blue(&mut h, 168.0), "eski satirdaki isaret kaybolmali");
     }
 
     /// Gercek akis: dokunus ayari servise gonderir, ekran servisin onayladigi ayarla yenilenir.
-    /// Liste ayni kaldigi icin satirlar yeniden kurulmamali; isaret cizilerek gelmeli ve secili
-    /// yontemin aciklamasi yumusakca acilmali.
+    /// Liste ayni kaldigi icin satirlar yeniden kurulmamali; isaret cizilerek gelmeli.
     #[test]
     fn selection_animates_after_service_confirms() {
         let mut h = Harness::new(1.0);
@@ -414,45 +452,19 @@ mod tests {
             let (r, g, b) = h.pixel(366.0, y - 4.0);
             b > 180 && r < 120 && g > 90
         };
-        assert!(blue(&mut h, 189.0) && !blue(&mut h, 242.0));
+        assert!(blue(&mut h, 168.0) && !blue(&mut h, 225.0));
         confirm(&h, "google", "disorder");
         let mut drawn_at = None;
         for step in 0..30 {
             h.advance(16);
             h.frame();
-            if drawn_at.is_none() && blue(&mut h, 242.0) {
+            if drawn_at.is_none() && blue(&mut h, 225.0) {
                 drawn_at = Some(step * 16 + 16);
             }
         }
         let at = drawn_at.expect("yeni satirda isaret cizilmeli");
         assert!(at >= 120, "servis onayindan sonra isaret cizilerek gelmeli, {at} ms'de tamamlandi");
-        assert!(!blue(&mut h, 189.0), "eski satirdaki isaret kaybolmali");
-
-        // Yontem: Ters sira (aciklamasi acik) -> Sahte TTL 4; Ters sira satiri bir anda degil
-        // yavasca kisalir (ikinci satirin ust kenari kademe kademe yukari kayar).
-        h.app.set_sub(1);
-        h.advance(600);
-        h.frame();
-        let row_top = |h: &mut Harness| -> f32 {
-            // Sahte TTL 4 satirinin basligi: y ekseninde ilk acik renkli nokta (x=40).
-            let mut y = 275.0;
-            while y < 360.0 {
-                let (r, _, _) = h.pixel(40.0, y);
-                if r > 150 {
-                    return y;
-                }
-                y += 1.0;
-            }
-            y
-        };
-        let before = row_top(&mut h);
-        confirm(&h, "google", "ttl4");
-        h.advance(64);
-        let mid = row_top(&mut h);
-        h.advance(600);
-        let after = row_top(&mut h);
-        assert!(after < before - 10.0, "aciklama kapaninca satir yukari kaymali ({before} -> {after})");
-        assert!(mid > after + 2.0 && mid < before - 1.0, "kayma yumusak olmali: {before} -> {mid} -> {after}");
+        assert!(!blue(&mut h, 168.0), "eski satirdaki isaret kaybolmali");
     }
 
     /// Alt sayfadaki bos bir yere tiklamak alttaki sayfaya (menu, ana ekran) gecmemeli.
@@ -562,7 +574,7 @@ mod tests {
     }
 
     /// Olcum (elle calistirilir): sayfa gecisinde bir karenin yazilim cizim suresi.
-    /// `cargo test --release -p goodbyedpi3-ui frame_cost -- --ignored --nocapture`
+    /// `cargo test --release -p dpi-ui frame_cost -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn frame_cost() {
@@ -662,6 +674,22 @@ mod tests {
         assert_eq!((toggles.get(), starts.get()), (1, 1));
     }
 
+    /// Hakkinda sayfasindaki baglantilar dogru adresi acar.
+    #[test]
+    fn about_page_links_open_their_sites() {
+        let mut h = Harness::new(1.0);
+        gallery::sample(&h, EngineState::Off);
+        let opened = Rc::new(RefCell::new(Vec::<String>::new()));
+        let log = opened.clone();
+        h.state().on_open_url(move |url| log.borrow_mut().push(url.to_string()));
+        h.app.set_depth(2);
+        h.app.set_sub(6);
+        h.advance(600);
+        h.click(200.0, 403.0);
+        h.click(200.0, 447.0);
+        assert_eq!(*opened.borrow(), ["https://github.com/unsalable/dpi-ui", "https://buymeacoffee.com/unsalable"]);
+    }
+
     /// Anahtar satirina tiklamak ters degeri bildirir; ekran degeri yalnizca ayar gelince degisir.
     #[test]
     fn toggle_rows_report_new_value() {
@@ -718,7 +746,7 @@ mod gallery {
     use shared::ipc::{EngineState, EngineStatus, LearnedHost};
 
     pub fn engine(state: EngineState) -> EngineStatus {
-        EngineStatus { state, message: None, since_ms: None, method_name: "Varsayılan".into(), dns_name: "Cloudflare".into() }
+        EngineStatus { state, message: None, since_ms: None, method_name: "Varsayılan".into(), dns_name: "Cloudflare".into(), ..Default::default() }
     }
 
     pub fn sample(h: &Harness, state: EngineState) {
@@ -729,7 +757,6 @@ mod gallery {
     /// Ozel durumlar: bagli, hata, uyari seridi, bildirim, acilir menu, hiz testi.
     #[test]
     fn states() {
-        use crate::BenchItem;
         use slint::{ModelRc, SharedString, VecModel};
         let mut h = Harness::new(1.0);
         sample(&h, EngineState::On);
@@ -775,12 +802,8 @@ mod gallery {
         h.click(200.0, 600.0);
         h.advance(300);
 
-        let bench = vec![
-            BenchItem { id: "cloudflare".into(), name: "Cloudflare".into(), ms: 18, ok: true, ratio: 1.0, note: "18 ms".into() },
-            BenchItem { id: "google".into(), name: "Google".into(), ms: 24, ok: true, ratio: 0.85, note: "24 ms".into() },
-            BenchItem { id: "adguard".into(), name: "AdGuard".into(), ms: 41, ok: true, ratio: 0.45, note: "41 ms".into() },
-            BenchItem { id: "quad9".into(), name: "Quad9".into(), ms: 0, ok: false, ratio: 0.0, note: "hata".into() },
-        ];
+        let result = |id: &str, name: &str, ms: Option<u32>| shared::ipc::BenchEntry { id: id.into(), name: name.into(), ok: ms.map_or(0, |_| 3), total: 3, median_ms: ms, error: None };
+        let bench = crate::window::bench_items(&[result("google", "Google", Some(74)), result("quad9", "Quad9", None), result("cloudflare", "Cloudflare", Some(18)), result("yandex", "Yandex", Some(190)), result("adguard", "AdGuard", Some(41))]);
         h.state().set_bench(ModelRc::new(VecModel::from(bench)));
         h.app.set_sub(2);
         h.advance(4000);
@@ -909,7 +932,7 @@ mod gallery {
                 app.global::<AppState>().set_method_index(i);
             }
         });
-        h.click(200.0, 530.0);
+        h.click(200.0, 442.0);
         let (w, hh) = h.size();
         let mut opening = Vec::new();
         for i in 0..24 {
@@ -922,7 +945,7 @@ mod gallery {
         strip("list-method-opening", &opening, w, hh, (0, 360, w, 280));
         h.advance(200);
         h.shot("list-method-open");
-        h.click(200.0, 530.0 + 44.0 * 2.0);
+        h.click(200.0, 442.0 + 44.0 * 2.0);
         h.advance(110);
         h.shot("list-method-switching");
         h.advance(500);
@@ -980,7 +1003,7 @@ mod gallery {
     }
 
     /// Ingilizce ekranlar (elle calistirilir: surecin dilini degistirdigi icin diger testlerle
-    /// ayni anda kosmamali). `GDPI3_SHOTS=<klasor> cargo test -p goodbyedpi3-ui english_pages -- --ignored`
+    /// ayni anda kosmamali). `GDPI3_SHOTS=<klasor> cargo test -p dpi-ui english_pages -- --ignored`
     #[test]
     #[ignore]
     fn english_pages() {
@@ -1048,7 +1071,7 @@ mod translations {
     }
 
     fn english() -> HashMap<String, String> {
-        let po = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("lang/en/LC_MESSAGES/goodbyedpi3-ui.po");
+        let po = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("lang/en/LC_MESSAGES/dpi-ui.po");
         let text = std::fs::read_to_string(po).unwrap();
         let mut map = HashMap::new();
         let mut id = None;
@@ -1424,7 +1447,7 @@ mod glyph {
 
     /// 60 kare/sn ham kareler (GDPI3_FRAMES=<klasor>): <klasor>/connect.raw (RGB, simge ve
     /// yazilar, 2x) + connect.json. Animasyonu video olarak incelemek icin; kare basina cizim
-    /// suresini de yazar. `cargo test -p goodbyedpi3-ui connect_video -- --ignored --nocapture`
+    /// suresini de yazar. `cargo test -p dpi-ui connect_video -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn connect_video() {

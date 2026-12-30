@@ -27,10 +27,20 @@ final class Native {
 
     private static native void init(String dataDir, String language);
 
-    /** Baglanir; {@code onlyIfAuto}: yalnizca "Acilista otomatik baglan" aciksa (telefon acilisi). */
+    /** Baglanir; {@code onlyIfAuto}: yalnizca kayitli secimler (otomatik baglan, reklam engelleyici) acilir. */
     static native void connect(boolean onlyIfAuto);
 
+    /** Surec oldurulup geri geldi: son hal surer. */
+    static native void restore();
+
+    /** Engellenen site uygulama kapanana kadar acilabilsin. */
+    static native void allowHost(String host);
+
+    /** Yalnizca engel asmayi kapatir (hizli ayar). */
     static native void disconnect();
+
+    /** Engel asmayi ve reklam engelleyiciyi kapatir (bildirim). */
+    static native void stopAll();
 
     static native boolean isConnected();
 

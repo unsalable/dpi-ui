@@ -15,6 +15,26 @@ pub fn set_window_theme(dark: bool) {
     bridge::set_dark_theme(dark);
 }
 
+/// Pencerenin ilk karesi cizilince Android'e haber verir; o zamana kadar acilis logosu durur.
+pub fn announce_first_frame(window: &slint::Window) {
+    let mut announced = false;
+    let _ = window.set_rendering_notifier(move |state, _| {
+        if matches!(state, slint::RenderingState::AfterRendering) && !announced {
+            announced = true;
+            bridge::first_frame();
+        }
+    });
+}
+
+/// Uygulamada secilen tema (0 sistem, 1 koyu, 2 acik) Android'e de bildirilir: acilis ekrani o renkte
+/// gelsin. Farkli renkte gelince Android uygulamaya yukaridan asagi inen bir perdeyle geciyordu.
+pub fn remember_theme(theme: u8) {
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    if LAST.swap(theme, std::sync::atomic::Ordering::Relaxed) != theme {
+        bridge::set_theme_mode(theme);
+    }
+}
+
 /// Gelistirici seceneklerinde animasyonlar kapatildiysa (sure olcegi 0) gecisler aninda.
 pub fn animations_enabled() -> bool {
     bridge::animations_enabled()
@@ -44,11 +64,6 @@ pub fn share_file_text(path: &Path, subject: &str) {
     let start = text.len().saturating_sub(MAX);
     let start = (start..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
     bridge::share_text(subject, &text[start..]);
-}
-
-/// Bagliyken kalici bildirimin metni.
-pub fn show_connected(detail: &str) {
-    bridge::update_notification(&shared::t!("Korumalı", "Protected"), detail);
 }
 
 pub fn vpn_permitted() -> bool {

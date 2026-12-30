@@ -17,4 +17,4 @@ pub use desync::{Desync, Pos};
 pub use resolve::{Resolve, SystemResolver};
 #[cfg(feature = "doh")]
 pub use resolve::{DohResolver, UdpResolver};
-pub use server::{DEFAULT_PORT, Event, Options, PAC_PATH, Proxy, Stats};
+pub use server::{DEFAULT_PORT, Event, HostFilter, Options, PAC_PATH, PageGuard, PageRequest, Proxy, Stats};

@@ -60,6 +60,7 @@ fn main() {
             Event::Opened { host, port, addr } => eprintln!("bağlandı  {host}:{port} -> {addr}"),
             Event::Desynced { host, segments } => eprintln!("parçalı   {host} ({segments} parça)"),
             Event::Failed { host, port, error } => eprintln!("HATA      {host}:{port}: {error}"),
+            Event::Blocked { host } => eprintln!("engellendi {host}"),
         }));
     }
     let proxy = Proxy::start(opts).unwrap_or_else(|e| fail(&format!("dinlenemedi: {e}")));

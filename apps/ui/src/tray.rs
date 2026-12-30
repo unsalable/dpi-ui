@@ -1,4 +1,4 @@
-//! Tepsi sureci (`GoodbyeDPI3.exe --tray`): saf Win32, Slint yuklenmez (~2 MB).
+//! Tepsi sureci (`DPI-UI.exe --tray`): saf Win32, Slint yuklenmez (~2 MB).
 //! Simge motor durumunu gosterir; sol tik pencereyi acar, sag tik uygulamaya ozel menu
 //! (`traymenu`).
 //! Explorer yeniden baslarsa (TaskbarCreated) simge yeniden eklenir.
@@ -222,7 +222,7 @@ pub fn run() -> i32 {
     let quit = winsys::quit_event() as usize;
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
-        let class = wide("GoodbyeDPI3Tray");
+        let class = wide("DpiUiTray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: instance, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
         RegisterClassW(&wc);
         // Gizli ust duzey pencere: TaskbarCreated yayinini yalnizca bunlar alir.
@@ -249,6 +249,7 @@ pub fn run() -> i32 {
         shared::i18n::set(crate::prefs::load().language);
         update_icon(true);
         ensure_autorun();
+        winsys::keep_tray_icon_pinned();
 
         let hwnd_val = hwnd as usize;
         let client = Client::start("tepsi", move |inc| {

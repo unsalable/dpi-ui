@@ -6,7 +6,7 @@ mod iconart;
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="GoodbyeDPI3" version="3.0.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="DPI-UI" version="3.0.0.0" processorArchitecture="amd64"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>
   </trustInfo>
@@ -49,13 +49,16 @@ fn main() {
     std::fs::write(&ico, iconart::build_ico(&[16, 20, 24, 32, 40, 48, 64, 256], iconart::Mark::App)).unwrap();
 
     let mut res = winresource::WindowsResource::new();
+    // Dilsiz (0) surum bilgisini Gorev Yoneticisi'nin Baslangic sekmesi okumuyor, dosya adini
+    // gosteriyordu.
+    res.set_language(0x0409);
     res.set_icon(ico.to_str().unwrap());
     res.set_manifest(MANIFEST);
     res.set("ProductName", "DPI UI");
     res.set("FileDescription", "DPI UI");
     res.set("CompanyName", "DPI UI");
     res.set("LegalCopyright", "MIT");
-    res.set("OriginalFilename", "GoodbyeDPI3.exe");
+    res.set("OriginalFilename", "DPI-UI.exe");
     if let Err(e) = res.compile() {
         println!("cargo:warning=Windows kaynaklari derlenemedi: {e}");
     }

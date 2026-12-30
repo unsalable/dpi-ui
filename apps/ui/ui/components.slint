@@ -63,16 +63,22 @@ export component Switch inherits Rectangle {
     background: root.checked ? Theme.green : Theme.fill;
     animate background { duration: Motion.base; }
 
+    /// Dugmenin yeri: 0 = kapali, 1 = acik. Konum dogrudan canlandirilsaydi hedefi, basinca degisen
+    /// genislige bagli olurdu; genislik oturana kadar animasyon her karede bastan baslar, dugme
+    /// acilirken yerinde beklerdi.
+    property <float> place: root.checked ? 1 : 0;
+    animate place { duration: 300ms * Motion.scale; easing: Curves.spring; }
+
     Rectangle {
         width: root.pressed ? 30px : 24px;
         height: 24px;
         y: 2px;
-        x: root.checked ? root.width - self.width - 2px : 2px;
+        x: 2px + root.place * (root.width - self.width - 4px);
         border-radius: self.height / 2;
         background: #FFFFFF;
         border-width: Theme.dark ? 0 : 1px;
         border-color: #00000014;
-        animate x, width { duration: 300ms * Motion.scale; easing: Curves.spring; }
+        animate width { duration: 200ms * Motion.scale; easing: Curves.out; }
     }
 }
 

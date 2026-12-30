@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub proxy_method: String,
     pub dns: DnsSettings,
     pub scope: ScopeSettings,
+    /// Reklam engelleyici (yalnizca Android surumunde).
+    pub adblock: AdblockSettings,
     /// Servis acilinca (ya da arayuz acilinca) baglantiyi da baslat.
     pub auto_connect: bool,
     /// Servis Windows ile otomatik baslasin (aksi halde el ile).
@@ -58,6 +60,7 @@ impl Default for AppConfig {
             proxy_method: String::new(),
             dns: DnsSettings::default(),
             scope: ScopeSettings::default(),
+            adblock: AdblockSettings::default(),
             auto_connect: true,
             start_with_windows: true,
             updates: UpdateMode::Auto,
@@ -66,6 +69,37 @@ impl Default for AppConfig {
             verbose_log: false,
             language: Language::System,
         }
+    }
+}
+
+/// Reklam engelleyicinin koruma seviyesi; her seviye bir oncekini kapsar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdblockLevel {
+    /// Yalnizca reklamlar.
+    Low,
+    /// Izleyiciler ve zararli siteler de.
+    #[default]
+    Medium,
+    /// Siki listeler, cerez onay pencereleri, sifresiz (http) sitelerde uyari.
+    Max,
+}
+
+/// Reklam engelleyici. Engel asmadan bagimsizdir: ikisi ayri ayri acilip kapanir.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AdblockSettings {
+    /// Son secim; uygulama ya da telefon acilinca buna gore baslar. Yalnizca
+    /// `Request::SetAdblock` degistirir.
+    pub enabled: bool,
+    pub level: AdblockLevel,
+    /// Listede olsa da engellenmeyen alan adlari (alt adlariyla).
+    pub allowed: Vec<String>,
+}
+
+impl Default for AdblockSettings {
+    fn default() -> Self {
+        Self { enabled: false, level: AdblockLevel::Medium, allowed: Vec::new() }
     }
 }
 
@@ -296,7 +330,7 @@ impl AppConfig {
             }
         }
         dedup_ids(&mut self.dns.custom, |d| &mut d.id);
-        for list in [&mut self.scope.targets, &mut self.scope.excluded] {
+        for list in [&mut self.scope.targets, &mut self.scope.excluded, &mut self.adblock.allowed] {
             let mut cleaned: Vec<String> = list.iter().filter_map(|h| engine::scope::normalize(h)).collect();
             cleaned.sort();
             cleaned.dedup();
@@ -510,6 +544,7 @@ mod tests {
     /// "Sistem DNS'ine dus" motor acikken degistirilince hemen gecerli olmali.
     #[test]
     fn dns_options_restart_the_engine() {
+        let _order = crate::i18n::LANGUAGE.lock().unwrap();
         let base = AppConfig::default();
         assert!(!base.engine_differs(&base));
         let mut c = base.clone();

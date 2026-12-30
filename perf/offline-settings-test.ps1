@@ -4,7 +4,7 @@
 # acik gosteriyor, kapatmak "bagli degil" diyordu; baglaninca kendiliginden kapaniyordu.)
 # Gercek servise dokunulmaz: ayar dosyasi gecici klasorde (GDPI3_DATA_DIR), hizmet once hic yok,
 # sonra betigin actigi sahte pipe (GDPI3_PIPE). Pencere ekranda kisa sure acilir.
-# Ornek: powershell -ExecutionPolicy Bypass -File perf\offline-settings-test.ps1 -Exe target\debug\GoodbyeDPI3.exe
+# Ornek: powershell -ExecutionPolicy Bypass -File perf\offline-settings-test.ps1 -Exe target\debug\DPI-UI.exe
 # Not: dosya bilerek yalnizca ASCII karakter icerir (Windows PowerShell 5.1 BOM'suz UTF-8'i yanlis okur).
 param(
     [Parameter(Mandatory = $true)] [string] $Exe,

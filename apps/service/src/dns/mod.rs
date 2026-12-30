@@ -31,7 +31,7 @@ mod tests {
 
 #[cfg(test)]
 mod live_tests {
-    /// Ag gerektirir: `cargo test -p goodbyedpi3-service live -- --ignored`.
+    /// Ag gerektirir: `cargo test -p dpi-ui-service live -- --ignored`.
     #[test]
     #[ignore]
     fn backup_resolves_and_cache_flushes() {

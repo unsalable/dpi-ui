@@ -1,11 +1,11 @@
 [package]
-name = "goodbyedpi3-ui"
+name = "dpi-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "GoodbyeDPI3"
+name = "DPI-UI"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,10 +1,10 @@
 //! DPI UI motor hizmeti.
 //!
 //! Kullanim:
-//!   GoodbyeDPI3-Service.exe --service      (Windows hizmet yoneticisi baslatir)
-//!   GoodbyeDPI3-Service.exe --console      (gelistirme: on planda calistir, yonetici)
-//!   GoodbyeDPI3-Service.exe --install [--manual]
-//!   GoodbyeDPI3-Service.exe --uninstall
+//!   DPI-UI-Service.exe --service      (Windows hizmet yoneticisi baslatir)
+//!   DPI-UI-Service.exe --console      (gelistirme: on planda calistir, yonetici)
+//!   DPI-UI-Service.exe --install [--manual]
+//!   DPI-UI-Service.exe --uninstall
 
 mod conflicts;
 mod controller;

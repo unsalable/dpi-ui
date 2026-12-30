@@ -24,6 +24,7 @@ export struct CategoryItem {
     checked: bool,
 }
 
+/// Hiz testinin bir satiri. `ratio`: cubugun dolulugu (0-1); sure uzadikca uzar.
 export struct BenchItem {
     id: string,
     name: string,
@@ -31,6 +32,8 @@ export struct BenchItem {
     ok: bool,
     ratio: float,
     note: string,
+    /// 0 = hizli, 1 = orta, 2 = yavas.
+    level: int,
 }
 
 export global AppState {
@@ -79,8 +82,6 @@ export global AppState {
     /// Site sonuclari (`note`: "123 ms · DNS 12 ms").
     in-out property <[BenchItem]> ping;
     in-out property <bool> ping-running;
-    /// Detayli testin baglami: "Varsayilan · Cloudflare DoH ile olculdu".
-    in-out property <string> ping-context;
     /// "En iyi yontemi bul" suruyor.
     in-out property <bool> find-running;
 
@@ -92,6 +93,15 @@ export global AppState {
     in-out property <[HostItem]> excluded;
     in-out property <[HostItem]> learned;
     in-out property <[CategoryItem]> categories;
+
+    // ---------------------------------------------------------------- reklam engelleyici (telefon)
+    in-out property <bool> ad-on;
+    /// Koruma seviyesi: 0 = az, 1 = orta, 2 = maksimum.
+    in-out property <int> ad-level: 1;
+    /// Engellenen baglanti sayisi ("1.284").
+    in-out property <string> ad-count: "0";
+    in-out property <[HostItem]> ad-recent;
+    in-out property <[HostItem]> ad-allowed;
 
     // ---------------------------------------------------------------- genel
     in-out property <bool> start-with-windows: true;
@@ -141,6 +151,10 @@ export global AppState {
     callback remove-excluded(string);
     callback forget-learned(string);
     callback clear-learned();
+    callback set-adblock(bool);
+    callback set-ad-level(int);
+    callback allow-ad(string);
+    callback remove-ad-allowed(string);
     callback set-start-with-windows(bool);
     callback set-auto-update(bool);
     callback check-update();

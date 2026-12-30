@@ -42,8 +42,23 @@ pub enum Event {
     /// Ilk mesaj bu kadar parca halinde gitti.
     Desynced { host: String, segments: usize },
     Failed { host: String, port: u16, error: String },
+    /// Ad engellenenler arasinda: hedefe hic baglanilmadi.
+    Blocked { host: String },
 }
 
+/// Bu ada (ve porta) baglanti acilmasin mi? (Reklam engelleyici.)
+pub type HostFilter = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
+/// Tarayicinin sifresiz (http://) sayfa acilisi.
+pub struct PageRequest<'a> {
+    pub host: &'a str,
+    pub path: &'a str,
+    /// Ad suzgecte engelli.
+    pub blocked: bool,
+}
+
+/// Sayfa acilisina sunucu yerine verilecek yanit (uyari sayfasi, https'e yonlendirme); `None`:
+/// istek oldugu gibi gitsin. Aga cikip birkac saniye surebilir.
+pub type PageGuard = Arc<dyn Fn(&PageRequest<'_>) -> Option<Vec<u8>> + Send + Sync>;
 pub type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 
 pub struct Options {
@@ -67,6 +82,7 @@ pub struct Stats {
     pub desynced: u64,
     pub failed: u64,
     pub rejected: u64,
+    pub blocked: u64,
 }
 
 #[derive(Default)]
@@ -75,6 +91,7 @@ struct Counters {
     desynced: AtomicU64,
     failed: AtomicU64,
     rejected: AtomicU64,
+    blocked: AtomicU64,
 }
 
 struct Shared {
@@ -83,6 +100,8 @@ struct Shared {
     /// Hangi sitelere uygulanacagi (Windows motoruyla ayni kural). Yoksa her siteye.
     scope: RwLock<Option<Arc<engine::Scope>>>,
     pac: RwLock<Option<Arc<str>>>,
+    filter: RwLock<Option<HostFilter>>,
+    guard: RwLock<Option<PageGuard>>,
     resolver: Arc<dyn Resolve>,
     events: Option<EventSink>,
     stop: AtomicBool,
@@ -96,6 +115,17 @@ impl Shared {
         if let Some(sink) = &self.events {
             sink(e);
         }
+    }
+
+    fn blocks(&self, host: &str, port: u16) -> bool {
+        // Kilit karar verilirken tutulmaz: ayar degisikligi baglantilari beklemesin.
+        let filter = self.filter.read().unwrap().clone();
+        let hit = filter.is_some_and(|f| f(host, port));
+        if hit {
+            self.counters.blocked.fetch_add(1, Ordering::Relaxed);
+            self.emit(Event::Blocked { host: host.to_owned() });
+        }
+        hit
     }
 }
 
@@ -115,6 +145,8 @@ impl Proxy {
             desync: RwLock::new(Arc::new(opts.desync)),
             scope: RwLock::new(None),
             pac: RwLock::new(None),
+            filter: RwLock::new(None),
+            guard: RwLock::new(None),
             resolver: opts.resolver,
             events: opts.events,
             stop: AtomicBool::new(false),
@@ -139,6 +171,16 @@ impl Proxy {
         *self.shared.scope.write().unwrap() = scope.map(Arc::new);
     }
 
+    /// Bu adlara acilmak istenen baglantilar geri cevrilir. Aciklar etkilenmez.
+    pub fn set_filter(&self, filter: Option<HostFilter>) {
+        *self.shared.filter.write().unwrap() = filter;
+    }
+
+    /// Sifresiz sayfa acilislarina (SOCKS5, port 80) karisir.
+    pub fn set_guard(&self, guard: Option<PageGuard>) {
+        *self.shared.guard.write().unwrap() = guard;
+    }
+
     pub fn set_desync(&self, d: Desync) {
         *self.shared.desync.write().unwrap() = Arc::new(d);
     }
@@ -156,6 +198,7 @@ impl Proxy {
             desynced: c.desynced.load(Ordering::Relaxed),
             failed: c.failed.load(Ordering::Relaxed),
             rejected: c.rejected.load(Ordering::Relaxed),
+            blocked: c.blocked.load(Ordering::Relaxed),
         }
     }
 
@@ -261,6 +304,10 @@ fn http(client: &mut TcpStream, s: &Shared) -> Option<Upstream> {
             let _ = client.write_all(status(400, "Bad Request").as_bytes());
             return None;
         };
+        if s.blocks(&host, port) {
+            let _ = client.write_all(status(403, "Forbidden").as_bytes());
+            return None;
+        }
         return match connect(&host, port, s) {
             Ok(stream) => {
                 client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").ok()?;
@@ -304,6 +351,10 @@ fn http(client: &mut TcpStream, s: &Shared) -> Option<Upstream> {
         let _ = client.write_all(status(400, "Bad Request").as_bytes());
         return None;
     };
+    if s.blocks(&host, port) {
+        let _ = client.write_all(status(403, "Forbidden").as_bytes());
+        return None;
+    }
     let mut out = format!("{method} {path} {version}\r\n");
     let mut has_host = false;
     for line in head?.split("\r\n").skip(1).filter(|l| !l.is_empty()) {
@@ -432,6 +483,18 @@ fn socks5(c: &mut TcpStream, s: &Shared) -> Option<Upstream> {
         let _ = c.write_all(&socks_reply(7));
         return None;
     }
+    if port == 80 {
+        let guard = s.guard.read().unwrap().clone();
+        if let Some(guard) = guard {
+            c.write_all(&socks_reply(0)).ok()?;
+            return guarded_page(c, host, s, &guard);
+        }
+    }
+    if s.blocks(&host, port) {
+        // 2: kural geregi izin yok.
+        let _ = c.write_all(&socks_reply(2));
+        return None;
+    }
     match connect(&host, port, s) {
         Ok(stream) => {
             c.write_all(&socks_reply(0)).ok()?;
@@ -448,6 +511,58 @@ fn socks5(c: &mut TcpStream, s: &Shared) -> Option<Upstream> {
             None
         }
     }
+}
+
+/// Port 80'e acilan baglanti: once istemcinin ilk mesaji okunur. Tarayicinin sayfa acilisi
+/// `guard`a sorulur; geri kalan her sey (uygulama istekleri, HTTP olmayan protokoller) gecer.
+fn guarded_page(c: &mut TcpStream, host: String, s: &Shared, guard: &PageGuard) -> Option<Upstream> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = c.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let get = buf.starts_with(b"GET ") || b"GET ".starts_with(&buf);
+        if !get || buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > MAX_HEAD {
+            break;
+        }
+    }
+    // Uygulama adi kendi cozduyse (hedef IP) ad istekten okunur.
+    let host = if host.parse::<IpAddr>().is_ok() { message_host(&buf).unwrap_or(host) } else { host };
+    let blocked = s.blocks(&host, 80);
+    if let Some(path) = page_path(&buf) {
+        if let Some(reply) = guard(&PageRequest { host: &host, path, blocked }) {
+            let _ = c.write_all(&reply);
+            // Kalan istek baytlari okunmadan kapatilirsa yanit yarida kesilebilir (RST).
+            let _ = c.shutdown(Shutdown::Write);
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            while matches!(c.read(&mut chunk), Ok(n) if n > 0) {}
+            return None;
+        }
+    }
+    if blocked {
+        return None;
+    }
+    match connect(&host, 80, s) {
+        Ok(stream) => Some(Upstream { stream, host, pending: buf }),
+        Err(e) => {
+            fail(s, host, 80, &e);
+            None
+        }
+    }
+}
+
+/// Istek bir tarayicinin sayfa acilisiysa yolu. Tarayicilar sifresiz sayfa acarken
+/// "Upgrade-Insecure-Requests: 1" yollar; uygulamalar ve sayfa ici istekler (resim, betik) yollamaz.
+fn page_path(request: &[u8]) -> Option<&str> {
+    let end = request.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let mut lines = std::str::from_utf8(&request[..end]).ok()?.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, path) = (first.next()?, first.next()?);
+    let page = lines.any(|l| l.split_once(':').is_some_and(|(n, v)| n.trim().eq_ignore_ascii_case("upgrade-insecure-requests") && v.trim() == "1"));
+    (method == "GET" && path.starts_with('/') && page).then_some(path)
 }
 
 fn socks_reply(code: u8) -> [u8; 10] {
@@ -509,11 +624,13 @@ fn udp_associate(c: &mut TcpStream, s: &Shared) {
     let up = {
         let (relay, out, stop, client) = (relay.clone(), out.clone(), stop.clone(), client.clone());
         let resolver = s.resolver.clone();
+        let filter = s.filter.read().unwrap().clone();
         let own = s.addr;
         let out_v6 = out.local_addr().is_ok_and(|a| a.is_ipv6());
         thread::Builder::new().name("proxy-udp-up".into()).stack_size(STACK).spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
-            let mut names: std::collections::HashMap<String, IpAddr> = std::collections::HashMap::new();
+            // Engellenen ad `None`: karar iliski basina bir kez verilir.
+            let mut names: std::collections::HashMap<String, Option<IpAddr>> = std::collections::HashMap::new();
             while let Ok((n, from)) = relay.recv_from(&mut buf) {
                 if stop.load(Ordering::SeqCst) {
                     return;
@@ -532,9 +649,18 @@ fn udp_associate(c: &mut TcpStream, s: &Shared) {
                 }
                 let Some((target, data)) = parse_udp(&buf[..n]) else { continue };
                 let ip = match target.0 {
+                    // Uygulama adi kendi cozmus (orn. ozel DNS): QUIC'te ad sifreli oldugu icin
+                    // engellenip engellenmeyecegi bilinemez. El sikismasi dusurulur; uygulama TCP'ye
+                    // gecer, orada ad ilk mesajdan okunur.
+                    UdpHost::Ip(_) if filter.is_some() && target.1 == 443 && is_quic_handshake(data) => continue,
                     UdpHost::Ip(ip) => ip,
                     UdpHost::Name(name) => match names.get(&name) {
-                        Some(ip) => *ip,
+                        Some(Some(ip)) => *ip,
+                        Some(None) => continue,
+                        None if filter.as_ref().is_some_and(|f| f(&name, target.1)) => {
+                            names.insert(name, None);
+                            continue;
+                        }
                         None => {
                             let Some(ip) = resolver.resolve(&name).ok().and_then(|v| v.iter().copied().find(IpAddr::is_ipv4).or(v.first().copied())) else {
                                 continue;
@@ -542,7 +668,7 @@ fn udp_associate(c: &mut TcpStream, s: &Shared) {
                             if names.len() >= 64 {
                                 names.clear();
                             }
-                            names.insert(name, ip);
+                            names.insert(name, Some(ip));
                             ip
                         }
                     },
@@ -604,6 +730,11 @@ fn unmap(a: SocketAddr) -> SocketAddr {
         },
         v4 => v4,
     }
+}
+
+/// QUIC uzun baslik (RFC 9000 17.2): baglantinin ilk paketleri. Surum 0 (pazarlik) haric.
+fn is_quic_handshake(d: &[u8]) -> bool {
+    d.len() >= 1200 && d[0] & 0xC0 == 0xC0 && d[1..5] != [0; 4]
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -788,11 +919,16 @@ fn send_first(mut client: &TcpStream, mut up: &TcpStream, mut first: Vec<u8>, ho
     }
 
     let scope = s.scope.read().unwrap().clone();
-    // Hedef IP olarak geldiyse (uygulama adi kendi cozdu) kapsam icin ad ilk mesajdan okunur.
+    // Hedef IP olarak geldiyse (uygulama adi kendi cozdu) kapsam ve engel icin ad ilk mesajdan okunur.
     let named;
     let host = match host.parse::<IpAddr>() {
         Ok(_) => {
             named = message_host(&first);
+            if named.as_deref().is_some_and(|n| s.blocks(n, up.peer_addr().map_or(0, |a| a.port()))) {
+                let _ = up.shutdown(Shutdown::Both);
+                let _ = client.shutdown(Shutdown::Both);
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
             named.as_deref().unwrap_or(host)
         }
         Err(_) => host,
@@ -857,5 +993,18 @@ mod tests {
         assert_eq!(split_host_port("a.com:x", 80), None);
         assert_eq!(split_host_port(":443", 80), None);
         assert_eq!(split_host_port("a.com:0", 80), None);
+    }
+
+    #[test]
+    fn quic_handshake_is_recognised() {
+        let mut d = vec![0u8; 1200];
+        d[0] = 0xC3;
+        d[4] = 1;
+        assert!(is_quic_handshake(&d));
+        assert!(!is_quic_handshake(&d[..600]), "ilk QUIC paketi en az 1200 bayttir");
+        d[0] = 0x43;
+        assert!(!is_quic_handshake(&d), "kisa baslik: suren baglanti");
+        d[0] = 0x80;
+        assert!(!is_quic_handshake(&d), "ses/oyun paketi");
     }
 }

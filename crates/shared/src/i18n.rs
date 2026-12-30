@@ -80,6 +80,10 @@ macro_rules! t {
     };
 }
 
+/// Dil surec genelinde tektir: onu degistiren ve dile bagli metin karsilastiran testler sirayla calisir.
+#[cfg(test)]
+pub(crate) static LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +91,7 @@ mod tests {
     #[test]
     fn picks_language_and_formats_both() {
         let n = 3;
+        let _order = LANGUAGE.lock().unwrap();
         set(Language::English);
         assert_eq!(crate::t!("{n} site", "{n} sites"), "3 sites");
         assert_eq!(crate::t!("Kapalı", "Off"), "Off");

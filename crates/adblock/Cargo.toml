@@ -1,0 +1,9 @@
+[package]
+name = "adblock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DPI UI'nin reklam engelleyicisi: filtre listelerini okur ve bir alan adinin engellenip engellenmeyecegine karar verir"
+
+[dependencies]
+engine = { path = "../engine" }

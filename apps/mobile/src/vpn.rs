@@ -21,10 +21,16 @@ use crate::bridge;
 
 /// Java'daki `Builder.setMtu` ile ayni.
 const MTU: u16 = 1500;
+/// Ayni anda tasinan akis (TCP, UDP ve DNS sorgusu). tun2proxy'nin varsayilani 200; her DNS sorgusu
+/// 10 saniye bir akis sayildigi icin telefonda cok uygulama ayni anda baglaninca siniri dolduruyor,
+/// yeni baglantilar ~10 saniye dusuruluyordu. Bosta duran akis yalnizca birkac KB bellek tutar.
+const MAX_SESSIONS: usize = 4096;
 
 #[derive(Default)]
 pub struct AndroidVpn {
     tun: Option<Tun>,
+    /// Kalici bildirimin basligi ve metni.
+    note: (String, String),
 }
 
 struct Tun {
@@ -39,6 +45,7 @@ impl Tun {
         let params = format!("socks5://{proxy}").parse().map_err(|e| format!("{e}"))?;
         let mut args = Args::default();
         args.proxy(params).tun_fd(Some(fd.as_raw_fd())).close_fd_on_drop(false).dns(ArgDns::Virtual).ipv6_enabled(true).verbosity(log::LevelFilter::Warn);
+        args.max_sessions = MAX_SESSIONS;
         let token = CancellationToken::new();
         let thread = {
             let token = token.clone();
@@ -85,7 +92,7 @@ fn run(args: Args, token: CancellationToken) {
     }
     // Kesme bu is parcacigini da bekler (join); kendi kendini beklememesi icin ayri is parcaciginda.
     if let Some(ctrl) = crate::engine_host::running() {
-        std::thread::spawn(move || ctrl.disconnect());
+        std::thread::spawn(move || ctrl.stop_all(false));
     }
 }
 
@@ -110,7 +117,7 @@ impl SystemProxy for AndroidVpn {
                 }
             };
         }
-        let raw: RawFd = bridge::start_vpn(&t!("Korumalı", "Protected"), "DPI UI", &t!("Bağlantıyı kes", "Disconnect"))?;
+        let raw: RawFd = bridge::start_vpn(&self.note.0, &self.note.1, &t!("Kapat", "Turn off"))?;
         // SAFETY: Java tarafi tanitici `detachFd` ile birakti; sahibi artik biziz.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         match Tun::start(fd, proxy) {
@@ -123,6 +130,14 @@ impl SystemProxy for AndroidVpn {
                 Err(e)
             }
         }
+    }
+
+    fn announce(&mut self, title: &str, detail: &str) {
+        let note = (title.to_owned(), detail.to_owned());
+        if self.tun.is_some() && self.note != note {
+            bridge::update_notification(title, detail);
+        }
+        self.note = note;
     }
 
     fn disable(&mut self) -> Result<(), String> {

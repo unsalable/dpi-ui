@@ -9,7 +9,9 @@ import android.graphics.Color;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -25,6 +27,10 @@ public class MainActivity extends NativeActivity {
     /** Acik etkinlik (yoksa null); yalnizca ana is parcacigindan okunur. */
     static MainActivity current;
 
+    /** Acilis logosu en cok bu kadar bekletilir (ms). */
+    private static final long FIRST_FRAME_LIMIT = 2000;
+    private boolean drawn;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         Native.ensureInit(this);
@@ -32,6 +38,32 @@ public class MainActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         // Pencere susu (DecorView) NativeActivity'nin onCreate'inde kurulur.
         edgeToEdge();
+        holdSplash();
+    }
+
+    /**
+     * Pencere, arayuz ilk karesini cizene kadar "hazir" sayilmaz; Android acilis logosunu o zamana
+     * kadar tutar. Yoksa logo, henuz bos (siyah) pencerenin ustunden perde gibi asagi iniyordu.
+     */
+    private void holdSplash() {
+        View decor = getWindow().getDecorView();
+        long limit = SystemClock.uptimeMillis() + FIRST_FRAME_LIMIT;
+        decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                if (!drawn && SystemClock.uptimeMillis() < limit) {
+                    return false;
+                }
+                decor.getViewTreeObserver().removeOnPreDrawListener(this);
+                return true;
+            }
+        });
+    }
+
+    /** Arayuz ilk karesini cizdi. */
+    void firstFrame() {
+        drawn = true;
+        getWindow().getDecorView().invalidate();
     }
 
     @Override

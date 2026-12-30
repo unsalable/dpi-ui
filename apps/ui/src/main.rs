@@ -1,9 +1,9 @@
 ﻿#![windows_subsystem = "windows"]
 
 //! DPI UI arayuzu.
-//!   GoodbyeDPI3.exe          pencere (tek ornek; ikinci acilis var olani one getirir)
-//!   GoodbyeDPI3.exe --tray   yalnizca tepsi simgesi (Slint yuklenmez)
-//!   GoodbyeDPI3.exe --quit   acik pencereyi ve tepsiyi kapatir
+//!   DPI-UI.exe          pencere (tek ornek; ikinci acilis var olani one getirir)
+//!   DPI-UI.exe --tray   yalnizca tepsi simgesi (Slint yuklenmez)
+//!   DPI-UI.exe --quit   acik pencereyi ve tepsiyi kapatir
 //!
 //! Mac'te tek surec: motor hizmeti (macservice) uygulamanin icinde calisir, pencere kapaninca
 //! uygulama menu cubugunda kalir.
@@ -39,6 +39,12 @@ fn main() {
         if let Some(path) = args.get(i + 1) {
             let ico = iconart::build_ico(&[16, 20, 24, 32, 40, 48, 64, 256], iconart::Mark::App);
             std::process::exit(if std::fs::write(path, ico).is_ok() { 0 } else { 1 });
+        }
+    }
+    // Eski adla (GoodbyeDPI3.exe) acildi: eski oturum acilisi kaydi ya da sabitlenmis kisayol.
+    if let Some(exe) = winsys::renamed_exe() {
+        if std::process::Command::new(exe).args(&args).spawn().is_ok() {
+            return;
         }
     }
     if args.iter().any(|a| a.eq_ignore_ascii_case("--tray")) {

@@ -48,6 +48,10 @@ pub enum Request {
     /// Indirilip dogrulanmis guncellemeyi simdi kur ("Otomatik yukle" kapaliyken kullanici ister).
     /// Kurulumu servis yapar; Windows onay sormaz.
     InstallUpdate,
+    /// Reklam engelleyiciyi ac/kapat. Engel asma (Connect/Disconnect) bundan etkilenmez.
+    SetAdblock { on: bool },
+    /// Reklam engelleyicinin sayaci ve son engellenenler.
+    GetAdblock,
     /// Mac: hazir yontemleri engelli bilinen sitelerde dener, en iyisini secip kaydeder (~10 sn).
     FindMethod,
 }
@@ -74,6 +78,8 @@ pub struct EngineStatus {
     pub since_ms: Option<u64>,
     pub method_name: String,
     pub dns_name: String,
+    /// Reklam engelleyici calisiyor (`state` yalnizca engel asmayi anlatir).
+    pub ad_blocking: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +95,23 @@ pub struct StatsSnapshot {
     pub dns_failures: u64,
     pub learned: u64,
     pub engine_errors: u64,
+}
+
+/// Reklam engelleyicinin durumu.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AdblockStatus {
+    /// Kurulumdan bu yana engellenen baglanti.
+    pub blocked: u64,
+    /// Son engellenen adlar, en yenisi basta.
+    pub recent: Vec<BlockedHost>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedHost {
+    pub host: String,
+    pub count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +207,7 @@ pub enum Response {
     /// `blocked`: yontemsiz denemede siteler acilmadi (hatta engel var). `best`: secilen yontem;
     /// engel yoksa ya da hicbir yontem yetmediyse bos.
     MethodSearch { best: Option<String>, blocked: bool, results: Vec<MethodTrial> },
+    Adblock { status: AdblockStatus },
     Error { message: String },
 }
 

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Mac'te motor hizmeti: proxy motorunu, PAC dosyasini ve sistem proxy ayarini yonetir; arayuzle Windows servisiyle ayni protokolu konusur"
 
 [dependencies]
+adblock = { path = "../adblock" }
 dnsclient = { path = "../dnsclient" }
 engine = { path = "../engine" }
 proxy = { path = "../proxy" }
@@ -16,6 +17,11 @@ ring = "0.17.14"
 # Uygulama ici HTTPS istemcisi (Android'de curl yok); dnsclient'la ayni surumler.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.10"
+# Filtre listeleri sikistirilmis iner (5 MB yerine 1,8 MB).
+flate2 = "1.1.10"
+
+[dev-dependencies]
+adblock = { path = "../adblock" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

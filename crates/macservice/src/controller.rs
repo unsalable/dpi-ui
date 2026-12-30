@@ -16,19 +16,26 @@ use dnsclient::doh::DohClient;
 use dnsclient::failover::{DnsHealth, Failover, HealthCallback, Server};
 use proxy::pac::PacScope;
 use proxy::{DohResolver, Options, Proxy, Resolve, SystemResolver, UdpResolver, presets};
-use shared::config::{ActiveDns, AppConfig, UpdateChannel, UpdateMode};
+use shared::config::{ActiveDns, AdblockLevel, AppConfig, UpdateChannel, UpdateMode};
 use shared::ipc::{EngineState, EngineStatus, Event, Request, Response, ServerMessage, StateSnapshot, StatsSnapshot};
 use shared::t;
 use shared::update::{UpdateState, UpdateStatus, Version};
 
+use crate::adblock::AdBlocker;
 use crate::sysproxy::SystemProxy;
+use crate::webguard::WebGuard;
 use crate::{error, info, search, updates, warn};
 
 /// Kendiliginden guncelleme denetimi en sik bu kadar arayla.
 const UPDATE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
 
+const RUNNING_BYPASS: &str = "dpi";
+const RUNNING_ADS: &str = "reklam";
+
 pub struct Controller {
     inner: Mutex<Inner>,
+    ads: Arc<AdBlocker>,
+    guard: Arc<WebGuard>,
     me: Weak<Controller>,
     data_dir: PathBuf,
     /// Tercih edilen proxy portu (0: rastgele; testler).
@@ -43,6 +50,9 @@ pub struct Controller {
 
 struct Inner {
     config: AppConfig,
+    /// Istenenler: engel asma (ana dugme) ve reklam engelleyici. Biri bile aciksa proxy calisir.
+    bypass: bool,
+    ads: bool,
     status: EngineStatus,
     proxy: Option<Proxy>,
     sys: Box<dyn SystemProxy>,
@@ -58,6 +68,23 @@ struct Inner {
     prepared: Option<updates::Prepared>,
     /// Denetim ya da indirme suruyor.
     update_busy: bool,
+}
+
+impl Inner {
+    /// Engel asma kapaliyken (yalnizca reklam engelleyici) hicbir sitenin ilk mesajina dokunulmaz.
+    fn scope(&self) -> engine::Scope {
+        if self.bypass { proxy_scope(&self.config) } else { engine::Scope::default() }
+    }
+
+    fn announce(&mut self) {
+        let ads = t!("Reklam engelleyici açık", "Ad blocker is on");
+        let (title, detail) = match (self.bypass, self.ads) {
+            (false, _) => (ads, "DPI UI".to_owned()),
+            (true, true) => (t!("Korumalı", "Protected"), ads),
+            (true, false) => (t!("Korumalı", "Protected"), format!("{} · {}", active_method(&self.config).label(shared::i18n::english()), self.config.active_dns().display_name())),
+        };
+        self.sys.announce(&title, &detail);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -124,10 +151,17 @@ impl Controller {
 
     /// `fetch`: yontem aramasinin istekleri (testlerde gercek siteler yerine sahte).
     pub fn with_fetch(config: AppConfig, sys: Box<dyn SystemProxy>, data_dir: PathBuf, port: u16, fetch: Arc<search::Fetch>) -> Arc<Self> {
+        let ads = AdBlocker::new(data_dir.join("adblock"));
+        ads.set_options(&config.adblock);
+        let guard = WebGuard::new(ads.clone());
         Arc::new_cyclic(|me| Controller {
+            ads,
+            guard,
             inner: Mutex::new(Inner {
                 status: EngineStatus { method_name: active_method(&config).label(shared::i18n::english()).into(), dns_name: config.active_dns().display_name(), ..Default::default() },
                 config,
+                bypass: false,
+                ads: false,
                 proxy: None,
                 sys,
                 pac_version: 0,
@@ -248,6 +282,11 @@ impl Controller {
                 Response::Ok
             }
             Request::FindMethod => self.find_method(),
+            Request::GetAdblock => Response::Adblock { status: self.ads.status() },
+            Request::SetAdblock { on } => match self.set_adblock(on) {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            },
             Request::CheckUpdate { forced } => {
                 self.check_update(forced);
                 Response::Ok
@@ -282,19 +321,132 @@ impl Controller {
         format!("http://{addr}{}?v={}", proxy::PAC_PATH, inner.pac_version)
     }
 
+    /// Engel asmayi acar.
     pub fn connect(&self) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
-        match self.start(&mut inner) {
-            Ok(()) => Ok(()),
-            Err(message) => {
-                error!("Bağlanılamadı: {message}");
-                Self::stop(&mut inner);
-                inner.status = EngineStatus { state: EngineState::Error, message: Some(message.clone()), ..Self::names(&inner.config) };
-                let status = inner.status.clone();
-                broadcast(&mut inner, Event::Engine { status });
-                Err(message)
-            }
+        inner.bypass = true;
+        self.apply(&mut inner, false)
+    }
+
+    /// Engel asmayi kapatir; reklam engelleyici aciksa calismaya devam eder.
+    pub fn disconnect(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.bypass = false;
+        let _ = self.apply(&mut inner, false);
+    }
+
+    /// Reklam engelleyiciyi acar/kapatir; engel asmaya dokunmaz. Acilamazsa secim kaydedilmez.
+    pub fn set_adblock(&self, on: bool) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.ads = on;
+        self.apply(&mut inner, false)?;
+        self.remember_adblock(&mut inner, on);
+        Ok(())
+    }
+
+    fn remember_adblock(&self, inner: &mut Inner, on: bool) {
+        if inner.config.adblock.enabled == on {
+            return;
         }
+        inner.config.adblock.enabled = on;
+        if let Err(e) = crate::store::save_config(&self.data_dir, &inner.config) {
+            warn!("Reklam engelleyici seçimi kaydedilemedi: {e}");
+        }
+        let config = Box::new(inner.config.clone());
+        broadcast(inner, Event::Config { config });
+    }
+
+    /// Uygulama ya da telefon acildi: "Acilista otomatik baglan" ve reklam engelleyici secimine
+    /// gore baslar. `bypass`: ayar kapali olsa da engel asma istendi (hizli ayar, her zaman acik
+    /// VPN). Acilacak bir sey yoksa `false`.
+    pub fn resume(&self, bypass: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.bypass |= bypass || inner.config.auto_connect;
+        inner.ads |= inner.config.adblock.enabled;
+        let wanted = inner.bypass || inner.ads;
+        if wanted {
+            let _ = self.apply(&mut inner, false);
+        }
+        wanted
+    }
+
+    /// Surec oldurulup geri geldi: oldurulmeden onceki hal (ayardaki acilis secimi degil) surer.
+    /// Acik bir sey yoktuysa `false`.
+    pub fn restore(&self) -> bool {
+        let last = std::fs::read_to_string(self.running_file()).unwrap_or_default();
+        let mut inner = self.inner.lock().unwrap();
+        inner.bypass |= last.contains(RUNNING_BYPASS);
+        inner.ads |= last.contains(RUNNING_ADS);
+        let wanted = inner.bypass || inner.ads;
+        if wanted {
+            let _ = self.apply(&mut inner, false);
+        }
+        wanted
+    }
+
+    fn running_file(&self) -> PathBuf {
+        self.data_dir.join("running")
+    }
+
+    /// Acik olanlari `restore` icin yazar; duzgun kapanista dosya kalmaz.
+    fn remember_running(&self, inner: &Inner) {
+        let names: Vec<&str> = [(inner.bypass, RUNNING_BYPASS), (inner.ads, RUNNING_ADS)].into_iter().filter(|(on, _)| *on).map(|(_, n)| n).collect();
+        let _ = if names.is_empty() { std::fs::remove_file(self.running_file()) } else { std::fs::write(self.running_file(), names.join(" ")) };
+    }
+
+    /// Ikisini de kapatir. `by_user`: kullanici bildirimden kapatti, reklam engelleyici secimi de
+    /// kapanir; degilse (VPN'i sistem geri aldi) bir sonraki acilista kaldigi yerden surer.
+    pub fn stop_all(&self, by_user: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        (inner.bypass, inner.ads) = (false, false);
+        let _ = self.apply(&mut inner, false);
+        if by_user {
+            self.remember_adblock(&mut inner, false);
+        }
+    }
+
+    /// Proxy'yi istenenlere gore baslatir, yerinde gunceller (baglantilar kopmaz) ya da kapatir.
+    /// `restart`: cozucu degisti, bastan kurulmali.
+    fn apply(&self, inner: &mut Inner, restart: bool) -> Result<(), String> {
+        let was = (inner.status.state, inner.status.ad_blocking);
+        let wanted = inner.bypass || inner.ads;
+        let mut result = Ok(());
+        if wanted && (restart || inner.proxy.is_none()) {
+            result = self.start(inner);
+        } else if wanted {
+            let (scope, filter) = (inner.scope(), self.ad_filter(inner.ads));
+            let proxy = inner.proxy.as_ref().unwrap();
+            proxy.set_scope(Some(scope));
+            proxy.set_filter(filter);
+            proxy.set_guard(self.page_guard(inner.ads, &inner.config));
+            inner.announce();
+        }
+        let failed_bypass = result.is_err() && inner.bypass;
+        if let Err(message) = &result {
+            error!("Bağlanılamadı: {message}");
+            (inner.bypass, inner.ads) = (false, false);
+        }
+        if !wanted || result.is_err() {
+            Self::stop(inner);
+        }
+        if !inner.ads {
+            self.ads.save_total();
+        }
+        let same = !restart && was.0 == EngineState::On && inner.bypass;
+        inner.status = EngineStatus {
+            state: if inner.bypass { EngineState::On } else if failed_bypass { EngineState::Error } else { EngineState::Off },
+            since_ms: if same { inner.status.since_ms } else { inner.bypass.then(now_ms) },
+            message: if same { inner.status.message.clone() } else { result.as_ref().err().filter(|_| failed_bypass).cloned() },
+            ad_blocking: inner.ads,
+            ..Self::names(&inner.config)
+        };
+        if was != (inner.status.state, inner.status.ad_blocking) {
+            self.remember_running(inner);
+            info!("Engel aşma: {:?}, reklam engelleyici: {}.", inner.status.state, if inner.ads { "açık" } else { "kapalı" });
+        }
+        let status = inner.status.clone();
+        broadcast(inner, Event::Engine { status });
+        result
     }
 
     fn names(cfg: &AppConfig) -> EngineStatus {
@@ -331,16 +483,43 @@ impl Controller {
         };
         let addr = proxy.local_addr();
         proxy.set_pac(Some(proxy::pac::script(addr, &pac_scope(&inner.config))));
-        proxy.set_scope(Some(proxy_scope(&inner.config)));
+        proxy.set_scope(Some(inner.scope()));
+        proxy.set_filter(self.ad_filter(inner.ads));
+        self.guard.set_proxy(addr);
+        proxy.set_guard(self.page_guard(inner.ads, &inner.config));
         inner.pac_version += 1;
         let url = Self::pac_url(inner, addr);
         inner.proxy = Some(proxy);
+        inner.announce();
         inner.sys.enable(&url, addr).map_err(|e| t!("Sistem proxy ayarı yapılamadı: {e}", "Couldn't set the system proxy: {e}"))?;
-        info!("Bağlandı: {addr}, yöntem {}, PAC {url}", active_method(&inner.config).id);
-        inner.status = EngineStatus { state: EngineState::On, since_ms: Some(now_ms()), ..Self::names(&inner.config) };
-        let status = inner.status.clone();
-        broadcast(inner, Event::Engine { status });
+        info!("Proxy açık: {addr}, yöntem {}, PAC {url}", active_method(&inner.config).id);
         Ok(())
+    }
+
+    /// Reklam engelleme aciksa proxy'nin suzgeci. Liste ilk acilista yuklenir, eskiyse arka
+    /// planda yenilenir.
+    fn ad_filter(&self, on: bool) -> Option<proxy::HostFilter> {
+        on.then(|| {
+            self.ads.activate();
+            let ads = self.ads.clone();
+            // Port 80'de sayfa uyarisi cikar; ayrica bildirim gelmesin.
+            Arc::new(move |host: &str, port: u16| ads.check(host, port != 80)) as proxy::HostFilter
+        })
+    }
+
+    /// Sifresiz sayfalarin korumasi: tehlikeli site uyarisi, en yuksek seviyede https'e gecme.
+    fn page_guard(&self, on: bool, cfg: &AppConfig) -> Option<proxy::PageGuard> {
+        self.guard.set_https_first(cfg.adblock.level == AdblockLevel::Max);
+        (on && cfg.adblock.level != AdblockLevel::Low).then(|| {
+            let guard = self.guard.clone();
+            Arc::new(move |r: &proxy::PageRequest<'_>| guard.answer(r)) as proxy::PageGuard
+        })
+    }
+
+    /// Bildirimdeki "Yine de ac": site uygulama kapanana kadar engellenmez.
+    pub fn allow_for_now(&self, host: &str) {
+        info!("Kullanıcı izin verdi: engellenen site bu oturumda açılabilir.");
+        self.ads.allow_for_now(host);
     }
 
     /// Sifreli DNS'in durumu degisti: bagliyken ana ekranda uyari gosterilir ya da kalkar.
@@ -370,21 +549,11 @@ impl Controller {
         }
     }
 
-    pub fn disconnect(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        let was = inner.status.state;
-        Self::stop(&mut inner);
-        inner.status = EngineStatus { state: EngineState::Off, ..Self::names(&inner.config) };
-        if was != EngineState::Off {
-            info!("Bağlantı kesildi.");
-        }
-        let status = inner.status.clone();
-        broadcast(&mut inner, Event::Engine { status });
-    }
-
     pub fn set_config(&self, new: AppConfig) -> Result<(), String> {
         let mut new = new.sanitized();
         new.validate()?;
+        // Anahtari yalnizca `set_adblock` cevirir (VPN'i de acip kapatir).
+        new.adblock.enabled = self.config().adblock.enabled;
         if !new.proxy_method.is_empty() && presets::method(&new.proxy_method).is_none() {
             return Err(t!("Seçili yöntem bulunamadı.", "The selected method wasn't found."));
         }
@@ -396,15 +565,18 @@ impl Controller {
         let old = std::mem::replace(&mut inner.config, new.clone());
         broadcast(&mut inner, Event::Config { config: Box::new(new.clone()) });
 
-        let running = inner.proxy.is_some() && inner.status.state == EngineState::On;
+        self.ads.set_options(&new.adblock);
+        let running = inner.proxy.is_some();
         let dns_changed = old.active_dns() != new.active_dns() || old.dns.fallback_to_system != new.dns.fallback_to_system;
         if running && dns_changed {
             // Cozucu proxy'yle birlikte kurulur: yeniden baslat.
-            drop(inner);
-            return self.connect();
+            return self.apply(&mut inner, true);
         }
         if running {
             let proxy = inner.proxy.as_ref().unwrap();
+            if old.adblock.level != new.adblock.level {
+                proxy.set_guard(self.page_guard(inner.ads, &new));
+            }
             if active_method(&old).id != active_method(&new).id {
                 proxy.set_desync(active_method(&new).desync());
                 info!("Yöntem değişti: {}", active_method(&new).id);
@@ -412,7 +584,7 @@ impl Controller {
             if pac_scope(&old) != pac_scope(&new) {
                 let addr = proxy.local_addr();
                 proxy.set_pac(Some(proxy::pac::script(addr, &pac_scope(&new))));
-                proxy.set_scope(Some(proxy_scope(&new)));
+                proxy.set_scope(Some(inner.scope()));
                 inner.pac_version += 1;
                 let url = Self::pac_url(&inner, addr);
                 if let Err(e) = inner.sys.enable(&url, addr) {
@@ -420,8 +592,8 @@ impl Controller {
                 }
             }
         }
-        let state = inner.status.state;
-        inner.status = EngineStatus { state, since_ms: inner.status.since_ms, message: inner.status.message.clone(), ..Self::names(&new) };
+        inner.status = EngineStatus { state: inner.status.state, since_ms: inner.status.since_ms, message: inner.status.message.clone(), ad_blocking: inner.status.ad_blocking, ..Self::names(&new) };
+        inner.announce();
         let status = inner.status.clone();
         broadcast(&mut inner, Event::Engine { status });
         Ok(())

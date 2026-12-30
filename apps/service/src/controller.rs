@@ -263,6 +263,8 @@ impl Controller {
                 _ => Response::Ok,
             },
             Request::FindMethod => self.find_method(),
+            // Reklam engelleyici yalnizca Android surumunde.
+            Request::GetAdblock | Request::SetAdblock { .. } => Response::Adblock { status: Default::default() },
             Request::BenchDns | Request::SitePing => {
                 match self.prepare_measurement(req, client.map_or(0, |(id, _)| id)) {
                     Ok(job) => self.measure(job),
@@ -502,6 +504,7 @@ impl Controller {
                 since_ms: None,
                 method_name: method.name.clone(),
                 dns_name: dns.display_name(),
+                ad_blocking: false,
             };
             let status = inner.status.clone();
             broadcast(inner, Event::Engine { status });
