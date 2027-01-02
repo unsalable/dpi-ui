@@ -339,7 +339,7 @@ pub fn check_and_download(current: &Version, beta: bool, progress: &mut dyn FnMu
 
     let version = candidate.version.to_string();
     let mut last = 0u8;
-    let data = https::get(&candidate.installer_url, "application/octet-stream", manifest.size, &mut |got, total| {
+    let data = https::download(&candidate.installer_url, "application/octet-stream", manifest.size, &mut |got, total| {
         let pct = (got * 100 / total.unwrap_or(manifest.size).max(1)).min(100) as u8;
         if pct >= last.saturating_add(5) {
             last = pct;

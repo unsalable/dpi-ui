@@ -247,6 +247,50 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
+// ---------------------------------------------------------------- indirme hizi
+
+/// Bazi hatlarda tek tek baglantilar takilir (ayni dosya bir baglantida 100 KB/sn, hemen
+/// ardindan acilanda 10 MB/sn). Paket bu hizin altinda gelirse yeni baglantiyla kaldigi yerden surer.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    pub min_bytes_per_sec: u64,
+    pub window: std::time::Duration,
+}
+
+pub const DOWNLOAD_PACE: Pace = Pace { min_bytes_per_sec: 256 * 1024, window: std::time::Duration::from_secs(2) };
+/// Yavas diye en fazla bu kadar baglanti birakilir; sonuncusu hizi ne olursa olsun surer (hat yavastir).
+pub const MAX_SLOW_SWITCHES: usize = 5;
+
+/// Pencere pencere hiz olcer.
+pub struct PaceMeter {
+    pace: Pace,
+    since: std::time::Instant,
+    bytes: u64,
+}
+
+impl PaceMeter {
+    pub fn new(pace: Pace, now: std::time::Instant) -> Self {
+        Self { pace, since: now, bytes: 0 }
+    }
+
+    /// Okunan baytlari ekler; son pencere sinirin altinda kaldiysa `true`.
+    pub fn too_slow(&mut self, read: usize, now: std::time::Instant) -> bool {
+        self.bytes += read as u64;
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed < self.pace.window {
+            return false;
+        }
+        let slow = (self.bytes as u128) * 1000 < u128::from(self.pace.min_bytes_per_sec) * elapsed.as_millis();
+        (self.since, self.bytes) = (now, 0);
+        slow
+    }
+}
+
+/// `Content-Range: bytes 100-199/200` -> 100.
+pub fn content_range_start(value: &str) -> Option<u64> {
+    value.trim().strip_prefix("bytes ")?.split('-').next()?.trim().parse().ok()
+}
+
 // ---------------------------------------------------------------- durum (IPC)
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,5 +427,24 @@ mod tests {
         let j = serde_json::to_string(&i).unwrap();
         assert!(j.contains("\"state\":\"installing\""), "{j}");
         assert_eq!(serde_json::from_str::<UpdateStatus>(&j).unwrap(), i);
+    }
+
+    #[test]
+    fn slow_connection_is_noticed_per_window() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut m = PaceMeter::new(DOWNLOAD_PACE, t);
+        assert!(!m.too_slow(1, at(1_900)), "pencere dolmadan karar verilmez");
+        assert!(m.too_slow(200 * 1024, at(2_000)), "100 KB/sn yavas");
+        assert!(!m.too_slow(2 * 1024 * 1024, at(4_000)), "1 MB/sn yeterli");
+        assert!(m.too_slow(0, at(6_000)), "hizli baslayip duran baglanti da yakalanir");
+    }
+
+    #[test]
+    fn content_range_forms() {
+        assert_eq!(content_range_start("bytes 100-199/200"), Some(100));
+        assert_eq!(content_range_start("bytes */200"), None);
+        assert_eq!(content_range_start("items 1-2/3"), None);
     }
 }

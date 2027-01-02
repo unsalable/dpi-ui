@@ -13,7 +13,7 @@
 ; /UPDATE=window|tray: 3.0.3 ve oncesinin arayuzden UAC ile baslattigi eski yol.
 
 #define AppName "DPI UI"
-#define AppVersion "3.1.9"
+#define AppVersion "3.2.0"
 #define AppPublisher "DPI UI"
 #define AppExe "DPI-UI.exe"
 #define ServiceExe "DPI-UI-Service.exe"
