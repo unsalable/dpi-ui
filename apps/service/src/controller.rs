@@ -474,26 +474,37 @@ impl Controller {
         }
         let method = inner.config.active_method();
         let dns = inner.config.active_dns();
-        let (dns_mode, dns_setup) = match &dns {
-            ActiveDns::Off => (DnsMode::Off, None),
-            ActiveDns::Encrypted { url, bootstrap, .. } => (
-                DnsMode::Intercept,
-                Some(engine_loop::DnsSetup {
-                    url: url.clone(),
-                    bootstrap: bootstrap.clone(),
-                    options: crate::dns::Options {
-                        fallback_to_system: inner.config.dns.fallback_to_system,
-                        skip_on_vpn: inner.config.dns.skip_on_vpn,
-                    },
-                }),
-            ),
+        let (dns_mode, dns_setup, tcp_dns_fallback) = match &dns {
+            ActiveDns::Off => (DnsMode::Off, None, None),
+            ActiveDns::Encrypted { url, bootstrap, .. } => {
+                let fallback = encrypted_tcp_dns_redirect(&inner.config.dns.provider);
+                (
+                    DnsMode::Intercept,
+                    Some(engine_loop::DnsSetup {
+                        url: url.clone(),
+                        bootstrap: bootstrap.clone(),
+                        options: crate::dns::Options {
+                            fallback_to_system: inner.config.dns.fallback_to_system,
+                            skip_on_vpn: inner.config.dns.skip_on_vpn,
+                        },
+                    }),
+                    fallback,
+                )
+            }
             ActiveDns::Redirect { v4, v6, .. } => (
                 DnsMode::Redirect(Redirect { v4: v4.map(|(a, p)| (a.octets(), p)), v6: v6.map(|(a, p)| (a.octets(), p)) }),
+                None,
                 None,
             ),
         };
         let scope = inner.config.build_scope(inner.learned.iter().map(|h| h.host.clone()));
-        let processor = Processor::new(method.config.clone(), dns_mode, scope);
+        let mut processor = Processor::new(method.config.clone(), dns_mode, scope).with_tcp_dns_policy(engine::TcpDnsPolicy {
+            fallback_to_system: inner.config.dns.fallback_to_system,
+            skip_on_vpn: inner.config.dns.skip_on_vpn,
+        });
+        if let Some(fallback) = tcp_dns_fallback {
+            processor = processor.with_tcp_dns_redirect(fallback);
+        }
 
         self.set_conflicts(inner, conflicts::scan());
 
@@ -755,6 +766,20 @@ fn apply_conflicts(inner: &mut Inner, found: Vec<Conflict>) {
     broadcast(inner, Event::Conflicts { conflicts });
 }
 
+/// Sifreli DNS kipinde TCP/53'e dusen sorgulari secili hazir saglayiciya yonlendirir.
+fn encrypted_tcp_dns_redirect(provider: &str) -> Option<Redirect> {
+    let p = shared::dns::preset(provider)?;
+    let v4 = p.udp_v4.and_then(|(a, port)| {
+        let port = if matches!(port, 53 | 5353) { port } else { 53 };
+        Some((a.parse::<std::net::Ipv4Addr>().ok()?.octets(), port))
+    });
+    let v6 = p.udp_v6.and_then(|(a, port)| {
+        let port = if matches!(port, 53 | 5353) { port } else { 53 };
+        Some((a.parse::<std::net::Ipv6Addr>().ok()?.octets(), port))
+    });
+    (v4.is_some() || v6.is_some()).then_some(Redirect { v4, v6 })
+}
+
 fn broadcast(inner: &mut Inner, event: Event) {
     let msg = ServerMessage::Event { event };
     // Yavas ya da kopmus istemci denetleyiciyi bekletmesin: kuyruk doluysa atilir.
@@ -928,5 +953,12 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_dns_fallback_requires_a_preset() {
+        assert!(encrypted_tcp_dns_redirect("custom").is_none());
+        let redirect = encrypted_tcp_dns_redirect("cloudflare").unwrap();
+        assert_eq!(redirect.v4, Some(([1, 1, 1, 1], 53)));
     }
 }

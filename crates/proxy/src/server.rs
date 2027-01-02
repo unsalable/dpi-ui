@@ -967,13 +967,11 @@ fn send_first(mut client: &TcpStream, mut up: &TcpStream, mut first: Vec<u8>, ho
 
 /// TLS ClientHello'daki SNI ya da HTTP istegindeki Host adi (kucuk harf, portsuz).
 fn message_host(msg: &[u8]) -> Option<String> {
-    match engine::tls::find_sni(msg) {
-        Some((off, len)) => {
-            let name = std::str::from_utf8(msg.get(off..off + len)?).ok()?.trim_end_matches('.').to_ascii_lowercase();
-            (!name.is_empty()).then_some(name)
-        }
-        None => split_host_port(engine::tls::http_host(msg)?, 80).map(|(name, _)| name),
+    if msg.first() == Some(&0x16) {
+        let name = engine::tls::sni_host(msg)?.trim_end_matches('.').to_ascii_lowercase();
+        return (!name.is_empty()).then_some(name);
     }
+    split_host_port(engine::tls::http_host(msg)?, 80).map(|(name, _)| name)
 }
 
 fn set_ttl(sock: &SockRef<'_>, v6: bool, ttl: u32) -> io::Result<()> {
@@ -983,6 +981,13 @@ fn set_ttl(sock: &SockRef<'_>, v6: bool, ttl: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_sni_is_not_a_hostname() {
+        let hello = engine::fakes::build_client_hello("Example.org.tr", 517, true);
+        assert_eq!(message_host(&hello[..hello.len() - 3]), None);
+        assert_eq!(message_host(&hello).as_deref(), Some("example.org.tr"));
+    }
 
     #[test]
     fn host_port_forms() {

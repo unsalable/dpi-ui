@@ -98,6 +98,48 @@ pub fn normalize(name: &str) -> Option<String> {
     ok.then_some(n)
 }
 
+/// Yapistirilan HTTP(S) adresinden ya da alan adindan yalnizca sunucu adini alir.
+pub fn normalize_input(name: &str) -> Option<String> {
+    let name = name.trim();
+    let address = match name.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => rest,
+        Some(_) => return None,
+        None => name,
+    };
+    let authority = address.split(['/', '?', '#']).next()?;
+    let host = match authority.split_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0) => host,
+        Some(_) => return None,
+        None => authority,
+    };
+    normalize(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_pasted_urls_and_host_ports() {
+        for (input, host) in [
+            ("https://libgen.bz/", "libgen.bz"),
+            ("http://libgen.li/index.php?a=1", "libgen.li"),
+            ("libgen.gl:443", "libgen.gl"),
+            (" HTTPS://Example.Org.:8443?q=a#b ", "example.org"),
+            ("*.Discord.COM.", "discord.com"),
+        ] {
+            assert_eq!(normalize_input(input).as_deref(), Some(host));
+        }
+        for bad in
+            ["com", "bad host.com", "geçersiz ad", "https://", "http://a.com@b.com", "a.com:bad", "a.com:65536", "[::1]:443", "//example.com/path"]
+        {
+            assert_eq!(normalize_input(bad), None, "{bad}");
+        }
+        assert_eq!(normalize("c.example##.banner"), None);
+        assert_eq!(normalize("b.example/ads"), None);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
     pub mode: ScopeMode,
