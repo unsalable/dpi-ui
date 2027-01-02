@@ -90,10 +90,7 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
                 let _ = tx.send(EngineMsg::DnsHealth { health });
             });
             let backup = dns::backup_client(&d.url);
-            let resolver = dns::Resolver::start(handle.clone(), client, backup, d.options, cb);
-            // Motor kapaliyken sistem DNS'inden gelmis (engelli) yanitlar onbellekte kalmasin.
-            dns::flush::flush_system_cache();
-            Some(resolver)
+            Some(dns::Resolver::start(handle.clone(), client, backup, d.options, cb))
         }
         Err(e) => {
             warn!("Şifreli DNS kurulamadı ({e}); sistem DNS'i kullanılacak.");
@@ -101,6 +98,7 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
         }
     });
     let dns_stats = resolver.as_ref().map(|r| r.stats.clone());
+    let dns_active = processor.dns_mode() != engine::DnsMode::Off;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Mutex::new(StatsSnapshot::default()));
@@ -123,6 +121,10 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
             })
             .map_err(|e| t!("Motor iş parçacığı başlatılamadı: {e}", "Couldn't start the engine thread: {e}"))?
     };
+    // Yakalama ve yonlendirme basladiktan sonra eski sistem DNS yanitlarini temizle.
+    if dns_active {
+        dns::flush::flush_system_cache();
+    }
     Ok(RunningEngine { handle, stop, thread: Some(thread), stats, dns_stats })
 }
 
