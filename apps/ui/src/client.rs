@@ -81,6 +81,20 @@ impl Client {
         client
     }
 
+    /// Testler: gercek hizmete ve kurulu GoodbyeDPI3 borusuna baglanmaz.
+    #[cfg(test)]
+    pub fn disconnected_for_test() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                writer: Mutex::new(None),
+                next: AtomicU64::new(1),
+                pending: Mutex::new(HashMap::new()),
+                stopped: AtomicBool::new(true),
+                protocol: AtomicU32::new(0),
+            }),
+        }
+    }
+
     pub fn request(&self, request: Request, cb: impl FnOnce(Response) + Send + 'static) {
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         self.inner.pending.lock().unwrap().insert(id, Box::new(cb));
