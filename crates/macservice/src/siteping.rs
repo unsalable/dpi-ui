@@ -1,9 +1,10 @@
 //! Detayli hiz testi (Mac/Android). Motor bagliyken istekler yerel proxy'den gecer;
 //! uygulamanin dogrudan TCP baglantilari PAC/VPN disinda kalir.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dnsclient::doh::DohClient;
@@ -12,6 +13,8 @@ use shared::config::{ActiveDns, AppConfig};
 use shared::ipc::SitePingEntry;
 
 use crate::http::{self, Options};
+
+const MAX_WORKERS: usize = 10;
 
 type Resolver = Arc<dyn Fn(&str) -> (Vec<IpAddr>, Option<u32>) + Send + Sync>;
 
@@ -51,9 +54,13 @@ fn probe_via_proxy(host: &str, path: &str, resolve: &dyn Fn(&str) -> (Vec<IpAddr
         out.error = Some("iptal".into());
         return out;
     }
+    if dnsclient::message::is_local_name(host) {
+        out.error = Some("DNS".into());
+        return out;
+    }
     let (addrs, dns_ms) = resolve(host);
     out.dns_ms = dns_ms;
-    if addrs.is_empty() {
+    if addrs.is_empty() || !addrs.iter().all(|ip| ping::is_public_ip(*ip)) {
         out.error = Some("DNS".into());
         return out;
     }
@@ -99,37 +106,60 @@ fn probe_site_maybe_proxy(
 }
 
 pub fn run(cfg: &AppConfig, cancel: &Arc<AtomicBool>, proxy: Option<SocketAddr>) -> (Vec<SitePingEntry>, bool) {
+    if cancel.load(Ordering::Relaxed) {
+        return (Vec::new(), true);
+    }
+    let targets = shared::sites::ping_targets(cfg);
+    let total = targets.len();
+    if total == 0 {
+        return (Vec::new(), false);
+    }
     let resolve = resolver(cfg, cancel.clone());
+    let queue = Arc::new(Mutex::new(targets.into_iter().enumerate().collect::<VecDeque<_>>()));
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut pending = 0usize;
-    for site in shared::sites::PING_SITES {
+    let workers = total.min(MAX_WORKERS);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
         let tx = tx.clone();
+        let queue = queue.clone();
         let resolve = resolve.clone();
         let cancel = cancel.clone();
-        pending += 1;
         let spawned = std::thread::Builder::new()
             .name("detayli-hiz".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                let out = probe_site_maybe_proxy(site.host, site.path, &|h| resolve(h), proxy, &cancel);
-                let _ = tx.send(SitePingEntry {
-                    id: site.id.into(),
-                    name: site.name.into(),
-                    host: site.host.into(),
-                    ok: out.ok,
-                    dns_ms: out.dns_ms,
-                    total_ms: out.total_ms,
-                    http_status: out.http_status,
-                    error: out.error,
-                });
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some((idx, site)) = next else { break };
+                    let out = probe_site_maybe_proxy(&site.host, &site.path, &|h| resolve(h), proxy, &cancel);
+                    let _ = tx.send((
+                        idx,
+                        SitePingEntry {
+                            id: site.id,
+                            name: site.name,
+                            host: site.host,
+                            ok: out.ok,
+                            dns_ms: out.dns_ms,
+                            total_ms: out.total_ms,
+                            http_status: out.http_status,
+                            error: out.error,
+                        },
+                    ));
+                }
             });
-        if spawned.is_err() {
-            pending -= 1;
+        if let Ok(handle) = spawned {
+            handles.push(handle);
         }
     }
     drop(tx);
-    let mut results = Vec::new();
-    while results.len() < pending {
+    if handles.is_empty() {
+        return (Vec::new(), cancel.load(Ordering::Relaxed));
+    }
+    let mut results = Vec::with_capacity(total);
+    while results.len() < total {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -139,8 +169,14 @@ pub fn run(cfg: &AppConfig, cancel: &Arc<AtomicBool>, proxy: Option<SocketAddr>)
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    results.sort_by_key(|r| shared::sites::PING_SITES.iter().position(|s| s.id == r.id).unwrap_or(usize::MAX));
-    (results, cancel.load(Ordering::Relaxed))
+    // "Durdur" suren baglantiyi beklemez; is parcaciklari kendi bayraklariyla biter.
+    if !cancel.load(Ordering::Relaxed) {
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+    results.sort_by_key(|(idx, _)| *idx);
+    (results.into_iter().map(|(_, entry)| entry).collect(), cancel.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]

@@ -43,7 +43,8 @@ pub struct Controller {
     /// "En iyi yontemi bul" istekleri (testlerde sahte).
     fetch: Arc<search::Fetch>,
     bench_cancel: Arc<std::sync::atomic::AtomicBool>,
-    ping_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Her hiz testi kendi bayragini alir: iptal edilen eski is parcaciklari yeni testi etkilemez.
+    ping_cancel: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     search_cancel: Arc<std::sync::atomic::AtomicBool>,
     searching: std::sync::atomic::AtomicBool,
 }
@@ -177,7 +178,7 @@ impl Controller {
             port,
             fetch,
             bench_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ping_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ping_cancel: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(false))),
             search_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             searching: std::sync::atomic::AtomicBool::new(false),
         })
@@ -209,7 +210,15 @@ impl Controller {
 
     #[cfg_attr(not(unix), allow(dead_code))]
     pub fn arm_ping(&self) {
-        self.ping_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.ping_cancel.lock().unwrap() = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+
+    fn ping_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.ping_cancel.lock().unwrap().clone()
+    }
+
+    fn cancel_ping(&self) {
+        self.ping_flag().store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -222,7 +231,7 @@ impl Controller {
     pub fn unsubscribe(&self, id: u64) {
         use std::sync::atomic::Ordering;
         self.bench_cancel.store(true, Ordering::SeqCst);
-        self.ping_cancel.store(true, Ordering::SeqCst);
+        self.cancel_ping();
         self.search_cancel.store(true, Ordering::SeqCst);
         self.inner.lock().unwrap().subscribers.retain(|(i, _)| *i != id);
     }
@@ -269,7 +278,8 @@ impl Controller {
             }
             Request::SitePing => {
                 let cfg = self.config();
-                let (results, cancelled) = crate::siteping::run(&cfg, &self.ping_cancel, self.proxy_addr());
+                let cancel = self.ping_flag();
+                let (results, cancelled) = crate::siteping::run(&cfg, &cancel, self.proxy_addr());
                 Response::SitePing {
                     results,
                     method_name: active_method(&cfg).label(shared::i18n::english()).into(),
@@ -278,7 +288,7 @@ impl Controller {
                 }
             }
             Request::CancelSitePing => {
-                self.ping_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.cancel_ping();
                 Response::Ok
             }
             Request::FindMethod => self.find_method(),

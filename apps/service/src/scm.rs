@@ -1,6 +1,6 @@
 //! Windows hizmet yonetimi: kurulum, kaldirma, baslangic turu ve hizmet izinleri.
 //!
-//! Hizmet izinleri, etkilesimli kullanicilarin (IU) hizmeti baslatip durdurabilmesine
+//! Hizmet izinleri, etkilesimli kullanicilarin (IU) hizmeti baslatabilmesine
 //! izin verir: boylece "El ile" baslangicta arayuz UAC sormadan motoru acabilir.
 
 use std::ffi::OsString;
@@ -23,8 +23,14 @@ use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 
 use shared::{SERVICE_NAME, t};
 
-// SYSTEM ve Yoneticiler tam; Etkilesimli kullanicilar: sorgula, baslat, durdur, oku.
-const SERVICE_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLORC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+// SYSTEM ve Yoneticiler tam; Etkilesimli kullanicilar: sorgula, baslat, oku.
+const SERVICE_SDDL: &str = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLORC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+
+#[test]
+fn interactive_users_can_start_but_cannot_stop_the_service() {
+    let grants: Vec<_> = SERVICE_SDDL.split('(').filter_map(|ace| ace.strip_suffix(";;;IU)")).collect();
+    assert_eq!(grants, ["A;;CCLCSWRPLORC"]);
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
