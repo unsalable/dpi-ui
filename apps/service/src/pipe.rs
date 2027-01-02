@@ -1,7 +1,7 @@
 //! Yerel named pipe sunucusu (`\\.\pipe\GoodbyeDPI3`).
 //!
-//! - Yalnizca bu bilgisayardaki etkilesimli kullanicilar baglanabilir (SDDL + uzak
-//!   istemci reddi). Ilk ornek bayragi baska bir surecin ayni adi kapmasini onler.
+//! - Uzak istemciler reddedilir. Her istekte SYSTEM, yukseltilmis yonetici veya
+//!   etkin konsol kullanicisi yetkilidir. Ilk ornek bayragi pipe adini korur.
 //! - Tutamaclar overlapped acilir: okuyucu ve yazici is parcaciklari birbirini
 //!   beklemez (senkron pipe'ta okuma beklerken yazma da bekler ve kilitlenir).
 //! - Yazici sinirli kuyrukla beslenir; yavas istemci servisi bekletmez. En fazla 8 istemci.
@@ -9,7 +9,7 @@
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -23,8 +23,8 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 
@@ -169,16 +169,223 @@ fn accept_loop(ctrl: Arc<Controller>, stop: Arc<AtomicBool>) {
     }
 }
 
+mod auth {
+    use std::ptr::null_mut;
+
+    use shared::pipeio::PipeHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, IsWellKnownSid, RevertToSelf,
+        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
+
+    #[derive(Default)]
+    struct CallerIdentity {
+        system: bool,
+        admin_enabled: bool,
+        pipe_session: Option<u32>,
+        token_session: Option<u32>,
+    }
+
+    struct ActiveConsole {
+        session: u32,
+        same_user: bool,
+    }
+
+    impl CallerIdentity {
+        fn in_session(&self, session: u32) -> bool {
+            session != 0 && session != u32::MAX && self.pipe_session == Some(session) && self.token_session == Some(session)
+        }
+    }
+
+    fn authorize_caller(identity: &CallerIdentity, active: Option<&ActiveConsole>) -> bool {
+        identity.system || identity.admin_enabled || active.is_some_and(|console| console.same_user && identity.in_session(console.session))
+    }
+
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            if unsafe { RevertToSelf() } == 0 {
+                // Istemci kimligiyle servis koduna donmek guvenli degil.
+                std::process::abort();
+            }
+        }
+    }
+
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn caller_token(pipe: &PipeHandle) -> Option<Token> {
+        unsafe {
+            if ImpersonateNamedPipeClient(pipe.raw()) == 0 {
+                return None;
+            }
+            let _revert = Revert;
+            let mut token = null_mut();
+            if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
+                return None;
+            }
+            Some(Token(token))
+        }
+    }
+
+    fn console_token(session: u32, as_service: bool) -> Option<Token> {
+        unsafe {
+            let mut token = null_mut();
+            if WTSQueryUserToken(session, &mut token) == 0 {
+                // Yalnizca yerel konsol/test kipinde SE_TCB_NAME eksik olabilir.
+                if as_service || !matches!(GetLastError(), ERROR_PRIVILEGE_NOT_HELD | ERROR_ACCESS_DENIED)
+                    || OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                {
+                    return None;
+                }
+            }
+            Some(Token(token))
+        }
+    }
+
+    // TOKEN_USER.User.Sid, ayni tamponun devamini gosterir. Tamponu yerinde doldur.
+    #[repr(C)]
+    struct UserInfo {
+        user: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+
+    impl Token {
+        fn user(&self) -> Option<Box<UserInfo>> {
+            let mut info = Box::new(UserInfo { user: TOKEN_USER::default(), sid: [0; SECURITY_MAX_SID_SIZE as usize] });
+            let mut len = 0;
+            let ok = unsafe {
+                GetTokenInformation(self.0, TokenUser, (&raw mut *info).cast(), size_of::<UserInfo>() as u32, &mut len)
+            };
+            (ok != 0).then_some(info)
+        }
+
+        fn session(&self) -> Option<u32> {
+            let mut session = 0u32;
+            let mut len = 0;
+            let ok = unsafe {
+                GetTokenInformation(self.0, TokenSessionId, (&raw mut session).cast(), size_of::<u32>() as u32, &mut len)
+            };
+            (ok != 0).then_some(session)
+        }
+
+        fn admin_enabled(&self) -> Option<bool> {
+            let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+            let mut size = SECURITY_MAX_SID_SIZE;
+            let mut member = 0;
+            unsafe {
+                if CreateWellKnownSid(WinBuiltinAdministratorsSid, null_mut(), sid.as_mut_ptr().cast(), &mut size) == 0
+                    || CheckTokenMembership(self.0, sid.as_mut_ptr().cast(), &mut member) == 0
+                {
+                    return None;
+                }
+            }
+            Some(member != 0)
+        }
+    }
+
+    pub(super) fn authorized(pipe: &PipeHandle, pipe_session: Option<u32>, as_service: bool) -> bool {
+        // WTS sorgusu, istemci kimliginden ciktiktan sonra yapilmali.
+        let Some(token) = caller_token(pipe) else { return false };
+        let Some(user) = token.user() else { return false };
+        let system = unsafe { IsWellKnownSid(user.user.User.Sid, WinLocalSystemSid) } != 0;
+        let Some(admin_enabled) = token.admin_enabled() else { return false };
+        let identity = CallerIdentity { system, admin_enabled, pipe_session, token_session: token.session() };
+        if authorize_caller(&identity, None) {
+            return true;
+        }
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        if !identity.in_session(session) {
+            return false;
+        }
+        let Some(active) = console_token(session, as_service).and_then(|t| t.user()) else { return false };
+        let same_user = unsafe { EqualSid(user.user.User.Sid, active.user.User.Sid) } != 0;
+        authorize_caller(&identity, Some(&ActiveConsole { session, same_user }))
+    }
+
+    #[test]
+    fn only_privileged_tokens_or_the_active_console_user_are_authorized() {
+        let mut caller = CallerIdentity { system: true, ..Default::default() };
+        assert!(authorize_caller(&caller, None));
+        caller.system = false;
+        caller.admin_enabled = true;
+        assert!(authorize_caller(&caller, None));
+        // UAC ile filtrelenmis (deny-only) uyelik CheckTokenMembership icin false.
+        caller.admin_enabled = false;
+        let mut active = ActiveConsole { session: 2, same_user: true };
+        for (pipe, token) in [(None, Some(2)), (Some(2), None), (Some(1), Some(2)), (Some(2), Some(1)), (Some(1), Some(1))] {
+            caller.pipe_session = pipe;
+            caller.token_session = token;
+            assert!(!authorize_caller(&caller, Some(&active)));
+        }
+        caller.pipe_session = Some(2);
+        caller.token_session = Some(2);
+        assert!(authorize_caller(&caller, Some(&active)));
+        assert!(!authorize_caller(&caller, None));
+        active.same_user = false;
+        assert!(!authorize_caller(&caller, Some(&active)));
+        for session in [0, u32::MAX] {
+            caller.pipe_session = Some(session);
+            caller.token_session = Some(session);
+            assert!(!authorize_caller(&caller, Some(&ActiveConsole { session, same_user: true })));
+        }
+    }
+}
+
+fn warn_denied() {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    static NEXT_WARNING: AtomicU64 = AtomicU64::new(0);
+    let now = unsafe { GetTickCount64() };
+    let next = NEXT_WARNING.load(Ordering::Relaxed);
+    if now >= next && NEXT_WARNING.compare_exchange(next, now + 30_000, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        warn!("Yetkisiz istemci isteği reddedildi.");
+    }
+}
+
+fn client_session(pipe: &PipeHandle) -> Option<u32> {
+    let mut session = 0;
+    (unsafe { GetNamedPipeClientSessionId(pipe.raw(), &mut session) } != 0).then_some(session)
+}
+
 fn serve(ctrl: Arc<Controller>, pipe: PipeHandle) {
+    serve_with_auth(ctrl, pipe, auth::authorized);
+}
+
+fn serve_with_auth(
+    ctrl: Arc<Controller>,
+    pipe: PipeHandle,
+    authorized: impl Fn(&PipeHandle, Option<u32>, bool) -> bool + Clone + Send + 'static,
+) {
     let id = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
-    // Istemcinin Windows oturumu: guncellemeden sonra arayuz ayni oturumda yeniden acilir.
-    let mut session = 0u32;
-    let session = (unsafe { GetNamedPipeClientSessionId(pipe.raw(), &mut session) } != 0).then_some(session);
     let Ok((reader, mut writer)) = pipe.split() else { return };
     let (tx, rx) = sync_channel::<ServerMessage>(64);
-    // Yazici, kuyruk kapaninca ya da yazma basarisiz olunca biter.
+    let as_service = ctrl.is_service();
+    let event_authorized = authorized.clone();
+    let denied = Arc::new(OnceLock::<ServerMessage>::new());
+    let final_reply = denied.clone();
     let spawned = std::thread::Builder::new().name("istemci-yazici".into()).stack_size(128 * 1024).spawn(move || {
         for msg in rx {
+            // Yetki kalktiysa kuyruktaki olaylari ve bekleyen olcum yanitlarini atla.
+            if let Some(reply) = final_reply.get() {
+                let _ = ipc::write_message(&mut writer, reply);
+                break;
+            }
+            if matches!(msg, ServerMessage::Event { .. }) {
+                let pipe = writer.pipe();
+                if !event_authorized(pipe, client_session(pipe), as_service) {
+                    // Yeni istek gelmese de bekleyen okumayi sonlandir ve aboneligi kaldir.
+                    unsafe { DisconnectNamedPipe(pipe.raw()) };
+                    break;
+                }
+            }
             if ipc::write_message(&mut writer, &msg).is_err() {
                 break;
             }
@@ -190,9 +397,26 @@ fn serve(ctrl: Arc<Controller>, pipe: PipeHandle) {
 
     let mut reader = BufReader::with_capacity(8 * 1024, reader);
     let mut buf = Vec::with_capacity(1024);
+    let mut had_access = false;
     loop {
         match ipc::read_message::<ClientMessage>(&mut reader, &mut buf) {
             Ok(Some(msg)) => {
+                let pipe = reader.get_ref().pipe();
+                let session = client_session(pipe);
+                if !authorized(pipe, session, as_service) {
+                    if had_access {
+                        ctrl.unsubscribe(id);
+                        had_access = false;
+                    }
+                    warn_denied();
+                    let response = Response::Error { message: shared::t!("Bu işlem için yetkiniz yok.", "You aren't authorized for this action.") };
+                    let reply = ServerMessage::Reply { id: msg.id, response };
+                    let _ = denied.set(reply.clone());
+                    // Kuyruk doluysa yazici zaten bir sonraki iletide ret yanitini gorecek.
+                    let _ = tx.try_send(reply);
+                    break;
+                }
+                had_access = true;
                 if let Request::Hello { client, .. } = &msg.request {
                     ctrl.register_client(id, session, client);
                 }
@@ -241,13 +465,117 @@ fn serve(ctrl: Arc<Controller>, pipe: PipeHandle) {
         }
     }
     // Aboneligi hemen sil: kuyrugun son gondericisi de dusunce yazici biter.
-    ctrl.unsubscribe(id);
+    if had_access {
+        ctrl.unsubscribe(id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn revoked_subscriber_gets_no_more_events_even_when_idle() {
+        use shared::update::UpdateState;
+
+        for idle in [true, false] {
+            let name = format!(r"\\.\pipe\gdpi3-revoke-{}-{idle}", std::process::id());
+            let handle = create_named(&name, true);
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let server = unsafe { PipeHandle::from_raw(handle) };
+            let client = PipeHandle::connect(&name, 2000).unwrap();
+            assert!(wait_for_client(server.raw()));
+            let (ctrl, _rx) = Controller::new(std::env::temp_dir(), false);
+            let allowed = Arc::new(AtomicBool::new(true));
+            let worker = std::thread::spawn({
+                let ctrl = ctrl.clone();
+                let allowed = allowed.clone();
+                move || serve_with_auth(ctrl, server, move |_, _, _| allowed.load(Ordering::SeqCst))
+            });
+            let (reader, mut writer) = client.split().unwrap();
+            let mut reader = BufReader::new(reader);
+            let mut read = || ipc::read_message::<ServerMessage>(&mut reader, &mut Vec::new()).unwrap();
+            let hello = Request::Hello { client: "pencere".into(), protocol: ipc::PROTOCOL_VERSION };
+            for (id, request) in [(1, hello), (2, Request::Subscribe)] {
+                ipc::write_message(&mut writer, &ClientMessage { id, request }).unwrap();
+                assert!(matches!(read(), Some(ServerMessage::Reply { id: reply, .. }) if reply == id));
+            }
+            assert_eq!(ctrl.ui_sessions().len(), 1);
+            ctrl.set_update(UpdateState::Checking, false);
+            assert!(matches!(read(), Some(ServerMessage::Event { .. })));
+            allowed.store(false, Ordering::SeqCst);
+            if idle {
+                ctrl.set_update(UpdateState::Idle, false);
+            } else {
+                ipc::write_message(&mut writer, &ClientMessage { id: 3, request: Request::GetStats }).unwrap();
+                assert!(matches!(read(), Some(ServerMessage::Reply { id: 3, response: Response::Error { .. } })));
+                assert!(ctrl.ui_sessions().is_empty());
+            }
+            assert!(read().is_none());
+            worker.join().unwrap();
+            assert!(ctrl.ui_sessions().is_empty());
+        }
+    }
+
+    #[test]
+    fn ipc_roundtrip_authorizes_each_message_before_dispatch() {
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
+        use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+
+        for anonymous in [false, true] {
+            let name = format!(r"\\.\pipe\gdpi3-auth-{}-{anonymous}", std::process::id());
+            let handle = create_named(&name, true);
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let server = unsafe { PipeHandle::from_raw(handle) };
+            let client = if anonymous {
+                let h = unsafe {
+                    CreateFileW(
+                        wide(&name).as_ptr(), shared::pipeio::CLIENT_ACCESS, 0, std::ptr::null(), OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, std::ptr::null_mut(),
+                    )
+                };
+                assert_ne!(h, INVALID_HANDLE_VALUE);
+                unsafe { PipeHandle::from_raw(h) }
+            } else {
+                PipeHandle::connect(&name, 2000).unwrap()
+            };
+            assert!(wait_for_client(server.raw()));
+            let mut session = 0;
+            assert_ne!(unsafe { GetNamedPipeClientSessionId(server.raw(), &mut session) }, 0);
+            let console = unsafe { WTSGetActiveConsoleSessionId() };
+            let allowed = !anonymous && (crate::store::tests::elevated() || (session != 0 && session == console));
+            let (ctrl, _rx) = Controller::new(std::env::temp_dir(), false);
+            let worker = std::thread::spawn({
+                let ctrl = ctrl.clone();
+                move || serve(ctrl, server)
+            });
+            {
+                let (reader, mut writer) = client.split().unwrap();
+                let mut reader = BufReader::new(reader);
+                let hello = Request::Hello { client: "pencere".into(), protocol: ipc::PROTOCOL_VERSION };
+                for (id, request) in [(1, hello), (2, Request::GetStats)] {
+                    ipc::write_message(&mut writer, &ClientMessage { id, request }).unwrap();
+                    let reply = ipc::read_message::<ServerMessage>(&mut reader, &mut Vec::new()).unwrap().unwrap();
+                    let ServerMessage::Reply { id: reply_id, response } = reply else { panic!("yanıt bekleniyor") };
+                    assert_eq!(reply_id, id);
+                    if allowed {
+                        assert!(matches!((id, &response), (1, Response::Hello { .. }) | (2, Response::Stats { .. })), "{response:?}");
+                    } else {
+                        assert!(matches!(&response, Response::Error { message }
+                            if matches!(message.as_str(), "Bu işlem için yetkiniz yok." | "You aren't authorized for this action.")));
+                    }
+                    assert_eq!(ctrl.ui_sessions().len(), usize::from(allowed));
+                    if !allowed {
+                        assert!(ipc::read_message::<ServerMessage>(&mut reader, &mut Vec::new()).unwrap().is_none());
+                        break;
+                    }
+                }
+            }
+            worker.join().unwrap();
+            assert!(ctrl.ui_sessions().is_empty());
+        }
+    }
 
     /// Kullanici baglanip konusabilir ama ayni adla ikinci bir sunucu acamaz.
     #[test]

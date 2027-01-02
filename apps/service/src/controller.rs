@@ -44,7 +44,7 @@ pub struct Controller {
     searcher: Searcher,
     bench_cancel: TestSlot,
     ping_cancel: TestSlot,
-    search_cancel: Arc<AtomicBool>,
+    search_cancel: TestSlot,
 }
 
 /// Olcum basina ayri bayrak: iptal edilen eski is parcacigi sonraki testi etkilemez.
@@ -52,26 +52,29 @@ pub struct Controller {
 struct TestSlot(Mutex<Option<(u64, Weak<AtomicBool>)>>);
 
 impl TestSlot {
-    fn start(&self, owner: u64) -> Result<Arc<AtomicBool>, String> {
+    fn start(&self, owner: u64, replace_cancelled: bool) -> Result<Arc<AtomicBool>, String> {
+        self.reserve(owner, replace_cancelled).ok_or_else(|| t!("Hız testi zaten sürüyor.", "A speed test is already running."))
+    }
+
+    fn reserve(&self, owner: u64, replace_cancelled: bool) -> Option<Arc<AtomicBool>> {
         let mut slot = self.0.lock().unwrap();
-        if let Some(active) = slot.as_ref().and_then(|(_, flag)| flag.upgrade()) {
-            if !active.load(Ordering::SeqCst) {
-                return Err(t!("Hız testi zaten sürüyor.", "A speed test is already running."));
-            }
+        if let Some(active) = slot.as_ref().and_then(|(_, flag)| flag.upgrade())
+            && (!replace_cancelled || !active.load(Ordering::SeqCst))
+        {
+            return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         *slot = Some((owner, Arc::downgrade(&cancel)));
-        Ok(cancel)
+        Some(cancel)
     }
 
     fn cancel(&self, client: Option<u64>) {
         let slot = self.0.lock().unwrap();
-        if let Some((owner, flag)) = &*slot {
-            if client.is_none_or(|id| id == *owner) {
-                if let Some(flag) = flag.upgrade() {
-                    flag.store(true, Ordering::SeqCst);
-                }
-            }
+        if let Some((owner, flag)) = &*slot
+            && client.is_none_or(|id| id == *owner)
+            && let Some(flag) = flag.upgrade()
+        {
+            flag.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -79,7 +82,7 @@ impl TestSlot {
 pub enum Measurement {
     Bench(Arc<AtomicBool>),
     Ping(Arc<AtomicBool>),
-    Search,
+    Search(Arc<AtomicBool>),
 }
 
 struct Inner {
@@ -101,7 +104,7 @@ pub fn now_ms() -> u64 {
 
 impl Controller {
     pub fn new(exe_dir: PathBuf, as_service: bool) -> (Arc<Self>, Receiver<EngineMsg>) {
-        Self::with_searcher(exe_dir, as_service, Arc::new(|dir, cfg, en, cancel| search::run(dir, cfg, en, cancel)))
+        Self::with_searcher(exe_dir, as_service, Arc::new(search::run))
     }
 
     fn with_searcher(exe_dir: PathBuf, as_service: bool, searcher: Searcher) -> (Arc<Self>, Receiver<EngineMsg>) {
@@ -134,7 +137,7 @@ impl Controller {
             searcher,
             bench_cancel: TestSlot::default(),
             ping_cancel: TestSlot::default(),
-            search_cancel: Arc::new(AtomicBool::new(false)),
+            search_cancel: TestSlot::default(),
         });
         (ctrl, rx)
     }
@@ -262,10 +265,9 @@ impl Controller {
                 Some(Err(message)) => Response::Error { message },
                 _ => Response::Ok,
             },
-            Request::FindMethod => self.find_method(),
             // Reklam engelleyici yalnizca Android surumunde.
             Request::GetAdblock | Request::SetAdblock { .. } => Response::Adblock { status: Default::default() },
-            Request::BenchDns | Request::SitePing => {
+            Request::BenchDns | Request::SitePing | Request::FindMethod => {
                 match self.prepare_measurement(req, client.map_or(0, |(id, _)| id)) {
                     Ok(job) => self.measure(job),
                     Err(message) => Response::Error { message },
@@ -285,19 +287,19 @@ impl Controller {
     /// IPC okuyucusu iptal istegini okumadan once olcumu kaydeder.
     pub fn prepare_measurement(&self, req: Request, id: u64) -> Result<Measurement, String> {
         match req {
-            Request::BenchDns => self.bench_cancel.start(id).map(Measurement::Bench),
-            Request::SitePing => self.ping_cancel.start(id).map(Measurement::Ping),
-            Request::FindMethod => {
-                self.arm_search();
-                Ok(Measurement::Search)
-            }
+            Request::BenchDns => self.bench_cancel.start(id, true).map(Measurement::Bench),
+            // Iptal edilen olcumun is parcaciklari bitmeden ikinci havuz acma.
+            Request::SitePing => self.ping_cancel.start(id, false).map(Measurement::Ping),
+            // Iptal edilen arama motoru geri yukleyene kadar yenisi baslamasin.
+            Request::FindMethod => self.search_cancel.reserve(id, false).map(Measurement::Search)
+                .ok_or_else(|| t!("Yöntem araması zaten sürüyor.", "A method search is already running.")),
             _ => unreachable!("olcum istegi bekleniyor"),
         }
     }
 
     pub fn measure(&self, job: Measurement) -> Response {
         match job {
-            Measurement::Search => self.find_method(),
+            Measurement::Search(cancel) => self.find_method(&cancel),
             Measurement::Bench(cancel) => {
                 let (results, cancelled) = crate::dns::bench::run_all_cancellable(&cancel);
                 Response::DnsBench {
@@ -559,10 +561,10 @@ impl Controller {
         shared::i18n::set(new.language);
         let old = std::mem::replace(&mut inner.config, new.clone());
 
-        if old.start_with_windows != new.start_with_windows && self.as_service {
-            if let Err(e) = scm::set_auto_start(new.start_with_windows) {
-                warn!("{e}");
-            }
+        if old.start_with_windows != new.start_with_windows && self.as_service
+            && let Err(e) = scm::set_auto_start(new.start_with_windows)
+        {
+            warn!("{e}");
         }
         inner.status.method_name = new.active_method().name;
         inner.status.dns_name = new.active_dns().display_name();
@@ -579,13 +581,16 @@ impl Controller {
     }
 
     /// Hazir yontemleri bu hatta dener; engel varsa en iyisini secip kaydeder.
-    pub fn find_method(&self) -> Response {
+    fn find_method(&self, cancel: &AtomicBool) -> Response {
+        if cancel.load(Ordering::SeqCst) {
+            return Response::Error { message: t!("Yöntem araması durduruldu.", "Method search stopped.") };
+        }
         if self.searching.swap(true, Ordering::SeqCst) {
             return Response::Error {
                 message: t!("Yöntem araması zaten sürüyor.", "A method search is already running."),
             };
         }
-        let result = self.run_find_method();
+        let result = self.run_find_method(cancel);
         self.finish_search();
         result
     }
@@ -600,7 +605,7 @@ impl Controller {
         }
     }
 
-    fn run_find_method(&self) -> Response {
+    fn run_find_method(&self, cancel: &AtomicBool) -> Response {
         let cfg = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(engine) = inner.engine.take() {
@@ -609,12 +614,12 @@ impl Controller {
             inner.config.clone()
         };
 
-        let out = match (self.searcher)(&self.exe_dir, &cfg, shared::i18n::english(), &self.search_cancel) {
+        let out = match (self.searcher)(&self.exe_dir, &cfg, shared::i18n::english(), cancel) {
             Ok(out) => out,
             Err(message) => return Response::Error { message },
         };
 
-        if self.search_cancel.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
             return Response::Error {
                 message: t!("Yöntem araması durduruldu.", "Method search stopped."),
             };
@@ -704,38 +709,27 @@ impl Controller {
         }
     }
 
-    pub fn arm_search(&self) {
-        if !self.searching.load(Ordering::SeqCst) {
-            self.search_cancel.store(false, Ordering::SeqCst);
-        }
-    }
-
     /// Istemci ayrilinca aboneligini hemen sil (yazici is parcacigi beklemesin).
-    /// Pencere kapandiysa suren olcumler de durdurulur; tepsi kopmasi testi kesmez.
+    /// Yalnizca bu baglantinin baslattigi olcumleri durdur.
     pub fn unsubscribe(&self, id: u64) {
         self.bench_cancel.cancel(Some(id));
         self.ping_cancel.cancel(Some(id));
+        self.search_cancel.cancel(Some(id));
         let mut inner = self.inner.lock().unwrap();
         inner.subscribers.retain(|(i, _)| *i != id);
         inner.ui_clients.retain(|(i, _, _)| *i != id);
-        let window_open = inner.ui_clients.iter().any(|(_, _, tray)| !*tray);
-        drop(inner);
-        if !window_open {
-            self.search_cancel.store(true, Ordering::SeqCst);
-        }
     }
 
     pub fn shutdown(&self) {
         self.bench_cancel.cancel(None);
         self.ping_cancel.cancel(None);
+        self.search_cancel.cancel(None);
         let mut inner = self.inner.lock().unwrap();
         inner.want_on = false;
         if let Some(engine) = inner.engine.take() {
             engine.stop();
         }
         inner.subscribers.clear();
-        drop(inner);
-        self.search_cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -792,16 +786,44 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut cleared = false;
         while let Ok(msg) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            if let ServerMessage::Event { event: Event::Conflicts { conflicts } } = msg {
-                if conflicts.iter().all(|c| c.pid != pid) {
-                    cleared = true;
-                    break;
-                }
+            if let ServerMessage::Event { event: Event::Conflicts { conflicts } } = msg
+                && conflicts.iter().all(|c| c.pid != pid)
+            {
+                cleared = true;
+                break;
             }
         }
         assert!(cleared, "arac kapaninca bos liste duyurulmali");
         assert!(ctrl.snapshot().conflicts.iter().all(|c| c.pid != pid));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_site_ping_holds_slot_until_workers_exit() {
+        let (ctrl, _rx) = Controller::new(std::env::temp_dir(), false);
+        let job = ctrl.prepare_measurement(Request::SitePing, 10).unwrap();
+        ctrl.unsubscribe(10);
+        assert!(ctrl.prepare_measurement(Request::SitePing, 11).is_err());
+        drop(job);
+        assert!(ctrl.prepare_measurement(Request::SitePing, 11).is_ok());
+    }
+
+    #[test]
+    fn method_search_is_owned_by_the_requesting_connection() {
+        let (ctrl, _rx) = Controller::new(std::env::temp_dir(), false);
+        let Measurement::Search(cancel) = ctrl.prepare_measurement(Request::FindMethod, 10).unwrap() else { unreachable!() };
+        assert!(ctrl.prepare_measurement(Request::FindMethod, 11).is_err());
+        ctrl.unsubscribe(11);
+        assert!(!cancel.load(Ordering::SeqCst));
+        ctrl.unsubscribe(10);
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(ctrl.prepare_measurement(Request::FindMethod, 11).is_err());
+        drop(cancel);
+        let Measurement::Search(next) = ctrl.prepare_measurement(Request::FindMethod, 11).unwrap() else { unreachable!() };
+        ctrl.unsubscribe(10);
+        assert!(!next.load(Ordering::SeqCst));
+        ctrl.shutdown();
+        assert!(next.load(Ordering::SeqCst));
     }
 
     #[test]
