@@ -15,6 +15,8 @@ use crate::message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEADLINE: Duration = Duration::from_secs(7);
+/// Yanit beklerken iptalin denetlenme araligi.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 type Resolver<'a> = dyn Fn(&str) -> (Vec<IpAddr>, Option<u32>) + 'a;
 
@@ -155,8 +157,14 @@ impl ProbeSocket<'_> {
 
 impl Read for ProbeSocket<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.tcp.set_read_timeout(Some(self.remaining()?))?;
-        self.tcp.read(buf)
+        loop {
+            self.tcp.set_read_timeout(Some(self.remaining()?.min(CANCEL_POLL)))?;
+            match self.tcp.read(buf) {
+                // Bekleme dilimi doldu: iptal ve toplam sure yeniden denetlenir.
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                r => return r,
+            }
+        }
     }
 }
 
@@ -303,6 +311,31 @@ mod tests {
         let out = probe_once("www.google.com", "/", &|_| (vec!["1.1.1.1".parse().unwrap()], Some(1)), &cancel);
         assert!(!out.ok);
         assert_eq!(out.error.as_deref(), Some("iptal"));
+    }
+
+    #[test]
+    fn silent_server_read_stops_on_cancel_and_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = AtomicBool::new(false);
+        let socket = |left| ProbeSocket {
+            tcp: TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+            deadline: Instant::now() + left,
+            cancel: &cancel,
+        };
+        let start = Instant::now();
+        assert_eq!(socket(Duration::from_millis(300)).read(&mut [0; 8]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= Duration::from_millis(300));
+
+        let mut s = socket(Duration::from_secs(30));
+        let start = Instant::now();
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(s.read(&mut [0; 8]).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        });
+        assert!(start.elapsed() < Duration::from_secs(5), "iptal toplam sureyi beklememeli");
     }
 
     #[test]

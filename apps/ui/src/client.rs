@@ -195,7 +195,8 @@ impl Client {
             }
 
             *self.inner.writer.lock().unwrap() = None;
-            self.inner.protocol.store(0, Ordering::SeqCst);
+            // Hello kabul edilmediyse (oturum arka planda) hizmet baglantiyi hep keser: seyrek dene.
+            let accepted = self.inner.protocol.swap(0, Ordering::SeqCst) != 0;
             let waiting: Vec<Callback> = self.inner.pending.lock().unwrap().drain().map(|(_, cb)| cb).collect();
             for cb in waiting {
                 cb(Response::Error { message: shared::t!("Motor hizmetiyle bağlantı koptu.", "Lost the connection to the engine service.") });
@@ -203,9 +204,11 @@ impl Client {
             if self.inner.stopped.load(Ordering::SeqCst) {
                 return;
             }
-            on(Incoming::Disconnected);
+            if accepted || !announced_down {
+                on(Incoming::Disconnected);
+            }
             announced_down = true;
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(if accepted { 500 } else { 3000 }));
         }
     }
 }

@@ -169,8 +169,11 @@ pub fn run(cfg: &AppConfig, cancel: &Arc<AtomicBool>, proxy: Option<SocketAddr>)
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    for handle in handles {
-        let _ = handle.join();
+    // "Durdur" suren baglantiyi beklemez; is parcaciklari kendi bayraklariyla biter.
+    if !cancel.load(Ordering::Relaxed) {
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
     results.sort_by_key(|(idx, _)| *idx);
     (results.into_iter().map(|(_, entry)| entry).collect(), cancel.load(Ordering::Relaxed))

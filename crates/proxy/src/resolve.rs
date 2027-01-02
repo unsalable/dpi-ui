@@ -131,9 +131,13 @@ mod doh {
                     if from != *server || n < 12 || resp[..2] != id.to_be_bytes() {
                         continue;
                     }
-                    // Kesilmis (TC=1) yanit: ayni sorguya baska paket gelmez,
-                    // zaman asimini beklemeden bu sunucudan vazgec.
+                    // Kesilmis (TC=1) yanit: ayni sorguya baska paket gelmez. Sigan adresler
+                    // baglanmaya yeter (onbellege konmaz); yoksa beklemeden siradaki sunucu.
                     if resp[2] & 0x02 != 0 {
+                        let addrs = message::answer_addrs(resp);
+                        if message::rcode(resp) == Some(0) && !addrs.is_empty() {
+                            return Ok(addrs);
+                        }
                         last = "DNS yanıtı kesildi (TC)".into();
                         break;
                     }

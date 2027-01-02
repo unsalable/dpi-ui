@@ -1,7 +1,7 @@
 //! Yerel named pipe sunucusu (`\\.\pipe\GoodbyeDPI3`).
 //!
-//! - Uzak istemciler reddedilir. Her istekte SYSTEM, yukseltilmis yonetici veya
-//!   etkin konsol kullanicisi yetkilidir. Ilk ornek bayragi pipe adini korur.
+//! - Ag uzerinden baglanan istemciler reddedilir. Her istekte SYSTEM, yukseltilmis yonetici veya
+//!   o an etkin oturumun (konsol ya da Uzak Masaustu) kullanicisi yetkilidir. Ilk ornek bayragi pipe adini korur.
 //! - Tutamaclar overlapped acilir: okuyucu ve yazici is parcaciklari birbirini
 //!   beklemez (senkron pipe'ta okuma beklerken yazma da bekler ve kilitlenir).
 //! - Yazici sinirli kuyrukla beslenir; yavas istemci servisi bekletmez. En fazla 8 istemci.
@@ -179,7 +179,9 @@ mod auth {
         SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
-    use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTSActive, WTSConnectState, WTSFreeMemory, WTSQuerySessionInformationW, WTSQueryUserToken,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 
     #[derive(Default)]
@@ -190,7 +192,8 @@ mod auth {
         token_session: Option<u32>,
     }
 
-    struct ActiveConsole {
+    /// Ekrani acik oturum. Kullanici degistirilince geride kalan oturum etkin sayilmaz.
+    struct ActiveSession {
         session: u32,
         same_user: bool,
     }
@@ -201,8 +204,8 @@ mod auth {
         }
     }
 
-    fn authorize_caller(identity: &CallerIdentity, active: Option<&ActiveConsole>) -> bool {
-        identity.system || identity.admin_enabled || active.is_some_and(|console| console.same_user && identity.in_session(console.session))
+    fn authorize_caller(identity: &CallerIdentity, active: Option<&ActiveSession>) -> bool {
+        identity.system || identity.admin_enabled || active.is_some_and(|a| a.same_user && identity.in_session(a.session))
     }
 
     struct Revert;
@@ -236,7 +239,20 @@ mod auth {
         }
     }
 
-    fn console_token(session: u32, as_service: bool) -> Option<Token> {
+    pub(super) fn session_active(session: u32) -> bool {
+        let mut state: *mut i32 = null_mut();
+        let mut len = 0;
+        unsafe {
+            if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, WTSConnectState, (&raw mut state).cast(), &mut len) == 0 || state.is_null() {
+                return false;
+            }
+            let active = len as usize >= size_of::<i32>() && *state == WTSActive;
+            WTSFreeMemory(state.cast());
+            active
+        }
+    }
+
+    fn session_token(session: u32, as_service: bool) -> Option<Token> {
         unsafe {
             let mut token = null_mut();
             if WTSQueryUserToken(session, &mut token) == 0 {
@@ -302,17 +318,17 @@ mod auth {
         if authorize_caller(&identity, None) {
             return true;
         }
-        let session = unsafe { WTSGetActiveConsoleSessionId() };
-        if !identity.in_session(session) {
+        let Some(session) = identity.token_session else { return false };
+        if !identity.in_session(session) || !session_active(session) {
             return false;
         }
-        let Some(active) = console_token(session, as_service).and_then(|t| t.user()) else { return false };
+        let Some(active) = session_token(session, as_service).and_then(|t| t.user()) else { return false };
         let same_user = unsafe { EqualSid(user.user.User.Sid, active.user.User.Sid) } != 0;
-        authorize_caller(&identity, Some(&ActiveConsole { session, same_user }))
+        authorize_caller(&identity, Some(&ActiveSession { session, same_user }))
     }
 
     #[test]
-    fn only_privileged_tokens_or_the_active_console_user_are_authorized() {
+    fn only_privileged_tokens_or_the_active_session_user_are_authorized() {
         let mut caller = CallerIdentity { system: true, ..Default::default() };
         assert!(authorize_caller(&caller, None));
         caller.system = false;
@@ -320,7 +336,7 @@ mod auth {
         assert!(authorize_caller(&caller, None));
         // UAC ile filtrelenmis (deny-only) uyelik CheckTokenMembership icin false.
         caller.admin_enabled = false;
-        let mut active = ActiveConsole { session: 2, same_user: true };
+        let mut active = ActiveSession { session: 2, same_user: true };
         for (pipe, token) in [(None, Some(2)), (Some(2), None), (Some(1), Some(2)), (Some(2), Some(1)), (Some(1), Some(1))] {
             caller.pipe_session = pipe;
             caller.token_session = token;
@@ -335,7 +351,7 @@ mod auth {
         for session in [0, u32::MAX] {
             caller.pipe_session = Some(session);
             caller.token_session = Some(session);
-            assert!(!authorize_caller(&caller, Some(&ActiveConsole { session, same_user: true })));
+            assert!(!authorize_caller(&caller, Some(&ActiveSession { session, same_user: true })));
         }
     }
 }
@@ -521,7 +537,6 @@ mod tests {
     #[test]
     fn ipc_roundtrip_authorizes_each_message_before_dispatch() {
         use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT};
-        use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 
         for anonymous in [false, true] {
             let name = format!(r"\\.\pipe\gdpi3-auth-{}-{anonymous}", std::process::id());
@@ -543,8 +558,7 @@ mod tests {
             assert!(wait_for_client(server.raw()));
             let mut session = 0;
             assert_ne!(unsafe { GetNamedPipeClientSessionId(server.raw(), &mut session) }, 0);
-            let console = unsafe { WTSGetActiveConsoleSessionId() };
-            let allowed = !anonymous && (crate::store::tests::elevated() || (session != 0 && session == console));
+            let allowed = !anonymous && (crate::store::tests::elevated() || (session != 0 && auth::session_active(session)));
             let (ctrl, _rx) = Controller::new(std::env::temp_dir(), false);
             let worker = std::thread::spawn({
                 let ctrl = ctrl.clone();

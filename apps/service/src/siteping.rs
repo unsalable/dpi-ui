@@ -98,9 +98,20 @@ pub fn run(cfg: &AppConfig, cancel: &Arc<AtomicBool>) -> (Vec<SitePingEntry>, bo
         }
     }
     drop(tx);
-    let mut results: Vec<_> = rx.into_iter().collect();
-    for handle in handles {
-        let _ = handle.join();
+    let mut results = Vec::with_capacity(total);
+    // "Durdur" suren baglantiyi beklemez. Is parcaciklari `cancel`i tuttugu icin onlar bitene
+    // kadar yeni test baslamaz (`TestSlot`).
+    while !cancel.load(Ordering::Relaxed) {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(r) => results.push(r),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if !cancel.load(Ordering::Relaxed) {
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
     // Sonuclar hedef sirasiyla donsun (hiza gore UI siralar).
     results.sort_by_key(|(idx, _)| *idx);
