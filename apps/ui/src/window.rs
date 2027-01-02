@@ -3,6 +3,7 @@
 //! (tek dogruluk kaynagi servis).
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,6 +69,9 @@ struct Ctx {
     /// suresi dolan zamanlayici yalnizca kendi grubunu atar.
     pending_edits: RefCell<Vec<PendingEdit>>,
     pending_batch: Cell<u32>,
+    /// Gonderilen ama hizmetten yankisi henuz gelmemis ayarlar (gonderim sirasiyla).
+    /// Eski bir yanki, daha yeni iyimser duzenlemeyi ezmesin diye tutulur.
+    in_flight_configs: RefCell<VecDeque<AppConfig>>,
     /// Telefonda reklam engelleyicinin sayacini yeniler; uygulama arkadayken durur.
     adblock_timer: Timer,
     /// Yaniti beklenen ac/kapa istekleri (VPN izni ve kurulumu birkac saniye surebilir). Hizli
@@ -221,6 +225,7 @@ impl Ctx {
             update_requested: Cell::new(false),
             pending_edits: RefCell::new(Vec::new()),
             pending_batch: Cell::new(0),
+            in_flight_configs: RefCell::new(VecDeque::new()),
             adblock_timer: Timer::default(),
             adblock_pending: Cell::new(0),
             saved_dir: RefCell::new(
@@ -239,6 +244,20 @@ impl Ctx {
         self.client.borrow().clone()
     }
 
+    /// Gonderilen ayari yanki takibine ekler (en cok 16; eskiler dusurulur). Hizmet ayari
+    /// duzelterek (or. site listesini siralayarak) yankiladigi icin duzeltilmis hali tutulur.
+    fn track_in_flight(&self, cfg: &AppConfig) {
+        let mut q = self.in_flight_configs.borrow_mut();
+        while q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back(cfg.clone().sanitized());
+    }
+
+    fn clear_in_flight(&self) {
+        self.in_flight_configs.borrow_mut().clear();
+    }
+
     fn toast(&self, message: &str, error: bool) {
         let Some(app) = self.ui() else { return };
         let st = app.global::<AppState>();
@@ -248,9 +267,12 @@ impl Ctx {
         st.set_toast_serial(self.toast_serial.get());
     }
 
-    /// Ayari kopyalayip degistirir ve servise gonderir. Ekran, servisin onayladigi
-    /// yeni ayar olay olarak gelince guncellenir. Hizmet kapaliysa degisiklik hemen ekranda
-    /// gorunur, hizmet (otomatik baglanmadan) baslatilir ve acilinca ona uygulanir.
+    /// Ayari kopyalayip degistirir ve servise gonderir. Degisiklik hemen `self.config` ve
+    /// ekrana yazilir; böylece ard arda gelen duzenlemeler eski kopyayi ezmez. Gonderilen
+    /// ayar `in_flight_configs` ile izlenir; böylece hizmetten gelen eski bir yanki daha
+    /// yeni iyimser duzenlemeyi ezmez. Hizmet reddederse hata gosterilir ve ayar servisten
+    /// yeniden alinir. Hizmet kapaliysa degisiklik hemen ekranda gorunur, hizmet (otomatik
+    /// baglanmadan) baslatilir ve acilinca ona uygulanir.
     fn edit<F: FnOnce(&mut AppConfig) + Clone + 'static>(&self, f: F) {
         if !self.connected.get() {
             self.edit_offline(f);
@@ -261,9 +283,16 @@ impl Ctx {
             return;
         };
         f(&mut cfg);
+        self.apply_config(cfg.clone().sanitized());
+        self.track_in_flight(&cfg);
         client.request(Request::SetConfig { config: Box::new(cfg) }, |r| {
             if let Response::Error { message } = r {
-                post_toast(message, true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctx(|c| {
+                        c.toast(&message, true);
+                        c.resync_config();
+                    })
+                });
             }
         });
     }
@@ -325,6 +354,7 @@ impl Ctx {
             Incoming::Connected(state) => self.apply_snapshot(*state),
             Incoming::Disconnected => {
                 self.connected.set(false);
+                self.clear_in_flight();
                 // Bekleyen degisiklik varsa ekranda o kalir (hizmet acilinca uygulanacak).
                 if self.pending_edits.borrow().is_empty() {
                     self.show_saved_state();
@@ -337,8 +367,25 @@ impl Ctx {
                     self.apply_engine();
                 }
                 Event::Config { config } => {
-                    self.apply_language(config.language);
-                    self.apply_config(*config);
+                    let config = *config;
+                    // Kendi gonderdigimiz ayarin yankisi mi? Eslesene kadarki
+                    // girisler duser; geride daha yenisi varsa bu eski yankidir
+                    // ve iyimser duzenlemeyi ezmemeli. Eslesme yoksa dis
+                    // degisikliktir (or. en iyi yontem bulundu): kuyruk temizlenir.
+                    let stale = {
+                        let mut q = self.in_flight_configs.borrow_mut();
+                        if let Some(pos) = q.iter().position(|c| c == &config) {
+                            q.drain(..=pos);
+                            !q.is_empty()
+                        } else {
+                            q.clear();
+                            false
+                        }
+                    };
+                    if !stale {
+                        self.apply_language(config.language);
+                        self.apply_config(config);
+                    }
                 }
                 Event::Learned { host } => {
                     self.toast(&t!("{} açılmıyordu; artık otomatik atlatılıyor.", "{} wasn't loading; it's now bypassed automatically.", host.host), false);
@@ -366,6 +413,7 @@ impl Ctx {
     }
 
     fn apply_snapshot(&self, state: StateSnapshot) {
+        self.clear_in_flight();
         self.connected.set(true);
         *self.engine.borrow_mut() = state.engine;
         *self.conflicts.borrow_mut() = state.conflicts;
@@ -385,6 +433,7 @@ impl Ctx {
                 f(&mut config);
             }
             if let Some(client) = self.client() {
+                self.track_in_flight(&config);
                 client.request(Request::SetConfig { config: Box::new(config.clone()) }, |r| {
                     if let Response::Error { message } = r {
                         let _ = slint::invoke_from_event_loop(move || {
@@ -823,6 +872,7 @@ impl Ctx {
                         }
                         if let Some(client) = self.client() {
                             let summary = if m.summary.is_empty() { t!("varsayılanlar", "defaults") } else { m.summary.join(", ") };
+                            self.track_in_flight(&m.config);
                             client.request(Request::SetConfig { config: Box::new(m.config) }, move |r| match r {
                                 Response::Ok => post_toast(t!("Eski sürüm ayarların aktarıldı: {summary}.", "Your settings from the old version were imported: {summary}."), false),
                                 Response::Error { message } => post_toast(t!("Eski ayarlar aktarılamadı: {message}", "Couldn't import the old settings: {message}"), true),
@@ -1105,14 +1155,32 @@ impl Ctx {
     }
 
     fn add_host(&self, host: &str, list: fn(&mut AppConfig) -> &mut Vec<String>) -> String {
-        let Some(name) = engine::scope::normalize(host) else {
+        // Toplu giriste tek gecersiz oge bile varsa hicbiri eklenmez; sessizce
+        // dusurmek kullaniciyi ekledim sanmasiyla birakir.
+        let rejected: Vec<&str> =
+            host_tokens(host).filter(|token| engine::scope::normalize_input(token).is_none()).collect();
+        if !rejected.is_empty() {
+            return t!("Geçersiz alan adı: {}. Hiçbiri eklenmedi.", "Invalid domain: {}. Nothing was added.", rejected.join(", "));
+        }
+        let names = parse_hosts(host);
+        if names.is_empty() {
             return t!("Geçerli bir alan adı gir (örn. site.com).", "Enter a valid domain (e.g. site.com).");
+        }
+        let new: Vec<String> = match self.config.borrow().clone() {
+            Some(mut cfg) => names.into_iter().filter(|name| !list(&mut cfg).contains(name)).collect(),
+            None => names,
         };
-        let exists = self.config.borrow_mut().as_mut().is_some_and(|c| list(c).contains(&name));
-        if exists {
+        if new.is_empty() {
             return t!("Zaten listede.", "Already in the list.");
         }
-        self.edit(move |c| list(c).push(name));
+        self.edit(move |c| {
+            let dest = list(c);
+            for name in new {
+                if !dest.contains(&name) {
+                    dest.push(name);
+                }
+            }
+        });
         String::new()
     }
 
@@ -1132,6 +1200,7 @@ impl Ctx {
 
     /// Hizmetin reddettigi degisiklik ekranda kalmasin: gecerli ayar yeniden alinir.
     fn resync_config(&self) {
+        self.clear_in_flight();
         let Some(client) = self.client() else { return };
         client.request(Request::GetState, |r| {
             if let Response::State { state } = r {
@@ -1140,6 +1209,27 @@ impl Ctx {
         });
     }
 
+}
+
+/// Virgul, noktali virgul, bosluk veya satir sonuyla ayrilmis ogeleri dondurur.
+fn host_tokens(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .map(|token| token.trim_matches(|c| matches!(c, '"' | '\'')))
+        .filter(|token| !token.is_empty())
+}
+
+/// Yapistirilan URL, host:port ve coklu listeyi alan adlarina cevirir.
+fn parse_hosts(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in host_tokens(input) {
+        if let Some(name) = engine::scope::normalize_input(token)
+            && !out.iter().any(|h| h == &name)
+        {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Yontem ekrani: bolum basligi, ana bolum, diger yontemler, sirali kimlikler, secili sira.
@@ -2080,5 +2170,114 @@ mod tests {
         ctx.pending_connect.set(Some(Instant::now() - MAX_PENDING));
         ctx.apply_engine();
         assert_eq!(power(), PowerState::Off, "yanit gelmezse gercek durum gosterilmeli");
+    }
+
+    /// Bagliyken ard arda iki duzenleme: ikincisi birincinin yazdigi ayari gormeli.
+    #[test]
+    fn consecutive_edits_keep_both_changes() {
+        let h = crate::uitest::Harness::new(1.0);
+        let ctx = Ctx::new(&h.app, Prefs::default(), true);
+        ctx.connected.set(true);
+        *ctx.client.borrow_mut() = Some(Client::disconnected_for_test());
+        ctx.apply_config(AppConfig::default().sanitized());
+
+        ctx.edit(|c| c.scope.targets.push("bir.com".into()));
+        ctx.edit(|c| c.scope.targets.push("iki.com".into()));
+        let targets = ctx.config.borrow().as_ref().unwrap().scope.targets.clone();
+        assert!(targets.iter().any(|h| h == "bir.com"), "ilk duzenleme durmali: {targets:?}");
+        assert!(targets.iter().any(|h| h == "iki.com"), "ikinci duzenleme durmali: {targets:?}");
+    }
+
+    /// Eski yanki yarisi: A ve B gonderildikten sonra A'nin yankisi gelirse
+    /// B ezilmemeli; ardindan C de uzerine eklenebilmeli.
+    #[test]
+    fn stale_config_echo_does_not_overwrite_newer_edits() {
+        let h = crate::uitest::Harness::new(1.0);
+        let ctx = Ctx::new(&h.app, Prefs::default(), true);
+        ctx.connected.set(true);
+        *ctx.client.borrow_mut() = Some(Client::disconnected_for_test());
+        ctx.apply_config(AppConfig::default().sanitized());
+
+        ctx.edit(|c| c.scope.targets.push("a.example.com".into()));
+        let cfg_a = ctx.config.borrow().clone().unwrap();
+        ctx.edit(|c| c.scope.targets.push("b.example.com".into()));
+        let cfg_b = ctx.config.borrow().clone().unwrap();
+        assert_eq!(ctx.in_flight_configs.borrow().len(), 2);
+
+        // A'nin (eski) yankisi: B hala yolda oldugu icin uygulanmamali.
+        ctx.on_incoming(Incoming::Event(Event::Config { config: Box::new(cfg_a) }));
+        assert_eq!(ctx.config.borrow().as_ref().unwrap(), &cfg_b, "eski yanki B'yi ezmemeli");
+        assert_eq!(ctx.in_flight_configs.borrow().len(), 1, "A duser, B kalir");
+
+        ctx.edit(|c| c.scope.targets.push("c.example.com".into()));
+        let targets = ctx.config.borrow().as_ref().unwrap().scope.targets.clone();
+        assert!(targets.iter().any(|t| t == "a.example.com"), "A durmali: {targets:?}");
+        assert!(targets.iter().any(|t| t == "b.example.com"), "B durmali: {targets:?}");
+        assert!(targets.iter().any(|t| t == "c.example.com"), "C durmali: {targets:?}");
+
+        // Dis degisiklik (kuyrukta yok): kuyruk temizlenir ve uygulanir.
+        let mut external = AppConfig::default().sanitized();
+        external.scope.targets = vec!["dis.example.com".into()];
+        ctx.on_incoming(Incoming::Event(Event::Config { config: Box::new(external.clone()) }));
+        assert_eq!(ctx.config.borrow().as_ref().unwrap(), &external);
+        assert!(ctx.in_flight_configs.borrow().is_empty());
+    }
+
+    /// Hizmet site listesini siralayip yankilar: alfabetik olmayan eklemelerde de eski yanki taninmali.
+    #[test]
+    fn reordered_echo_from_the_service_is_still_recognized() {
+        let h = crate::uitest::Harness::new(1.0);
+        let ctx = Ctx::new(&h.app, Prefs::default(), true);
+        ctx.connected.set(true);
+        *ctx.client.borrow_mut() = Some(Client::disconnected_for_test());
+        ctx.apply_config(AppConfig::default().sanitized());
+
+        let mut first = ctx.config.borrow().clone().unwrap();
+        first.scope.targets = vec!["z.example.com".into(), "a.example.com".into()];
+        let sent = first.scope.targets.clone();
+        ctx.edit(move |c| c.scope.targets = sent);
+        ctx.edit(|c| c.scope.targets.push("b.example.com".into()));
+        ctx.on_incoming(Incoming::Event(Event::Config { config: Box::new(first.sanitized()) }));
+        assert_eq!(ctx.config.borrow().as_ref().unwrap().scope.targets, ["a.example.com", "b.example.com", "z.example.com"]);
+        assert_eq!(ctx.in_flight_configs.borrow().len(), 1);
+    }
+
+    #[test]
+    fn add_host_accepts_urls_and_many_domains() {
+        let h = crate::uitest::Harness::new(1.0);
+        let ctx = Ctx::new(&h.app, Prefs::default(), true);
+        ctx.apply_config(AppConfig::default().sanitized());
+
+        let err = ctx.add_host("https://libgen.bz/path, http://libgen.li:443\nlibgen.gl", |c| &mut c.scope.targets);
+        assert!(err.is_empty(), "{err}");
+        let targets = ctx.config.borrow().as_ref().unwrap().scope.targets.clone();
+        assert_eq!(targets, ["libgen.bz", "libgen.li", "libgen.gl"]);
+
+        let err = ctx.add_host("\"libgen.li, libgen.gl,libgen.la; libgen.vg\"", |c| &mut c.scope.targets);
+        assert!(err.is_empty(), "{err}");
+        let targets = ctx.config.borrow().as_ref().unwrap().scope.targets.clone();
+        assert_eq!(targets, ["libgen.bz", "libgen.li", "libgen.gl", "libgen.la", "libgen.vg"]);
+
+        let bad = ctx.add_host("bu bir alan adi degil", |c| &mut c.scope.targets);
+        assert!(!bad.is_empty(), "gecersiz girdi hata vermeli");
+        let again = ctx.add_host("https://libgen.bz/", |c| &mut c.scope.targets);
+        assert!(!again.is_empty(), "listedeki alan yeniden eklenmemeli");
+        assert_eq!(ctx.config.borrow().as_ref().unwrap().scope.targets, targets);
+    }
+
+    #[test]
+    fn add_host_rejects_mixed_valid_and_invalid_batch() {
+        let h = crate::uitest::Harness::new(1.0);
+        let ctx = Ctx::new(&h.app, Prefs::default(), true);
+        ctx.apply_config(AppConfig::default().sanitized());
+
+        let err = ctx.add_host("good.com, not a domain", |c| &mut c.scope.targets);
+        assert!(!err.is_empty(), "karisik toplu giris hata vermeli: {err}");
+        assert!(err.contains("not"), "hata gecersiz ogeyi saymali: {err}");
+        assert!(ctx.config.borrow().as_ref().unwrap().scope.targets.is_empty(), "hicbiri eklenmemeli");
+
+        let ok = ctx.add_host("good.com", |c| &mut c.scope.targets);
+        assert!(ok.is_empty(), "{ok}");
+        assert_eq!(ctx.config.borrow().as_ref().unwrap().scope.targets, ["good.com"]);
     }
 }

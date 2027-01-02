@@ -90,10 +90,7 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
                 let _ = tx.send(EngineMsg::DnsHealth { health });
             });
             let backup = dns::backup_client(&d.url);
-            let resolver = dns::Resolver::start(handle.clone(), client, backup, d.options, cb);
-            // Motor kapaliyken sistem DNS'inden gelmis (engelli) yanitlar onbellekte kalmasin.
-            dns::flush::flush_system_cache();
-            Some(resolver)
+            Some(dns::Resolver::start(handle.clone(), client, backup, d.options, cb))
         }
         Err(e) => {
             warn!("Şifreli DNS kurulamadı ({e}); sistem DNS'i kullanılacak.");
@@ -101,6 +98,7 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
         }
     });
     let dns_stats = resolver.as_ref().map(|r| r.stats.clone());
+    let dns_active = processor.dns_mode() != engine::DnsMode::Off;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Mutex::new(StatsSnapshot::default()));
@@ -123,6 +121,10 @@ pub fn start(dir: &Path, mut processor: Processor, dns_setup: Option<DnsSetup>, 
             })
             .map_err(|e| t!("Motor iş parçacığı başlatılamadı: {e}", "Couldn't start the engine thread: {e}"))?
     };
+    // Yakalama ve yonlendirme basladiktan sonra eski sistem DNS yanitlarini temizle.
+    if dns_active {
+        dns::flush::flush_system_cache();
+    }
     Ok(RunningEngine { handle, stop, thread: Some(thread), stats, dns_stats })
 }
 
@@ -142,6 +144,8 @@ fn run(
     let mut panics = 0u32;
     let mut panic_window = Instant::now();
     let mut send_errors = 0u64;
+    let tcp_dns = processor.tcp_dns_policy();
+    let vpn = dns::vpn::VpnDetector::default();
 
     while !stop.load(Ordering::Relaxed) {
         let (len, count) = match handle.recv_batch(&mut buf, &mut addrs) {
@@ -177,6 +181,17 @@ fn run(
 
             let now = started.elapsed().as_millis() as u64;
             let outbound = addr.outbound();
+            // Sifreli DNS'in UDP'de dokunmadigi sorgulara (VPN, yerel ad) TCP'de de dokunulmaz.
+            if outbound
+                && let Some((client, server)) = processor.opens_tcp_dns(pkt)
+                && ((tcp_dns.skip_on_vpn && vpn.is_vpn(addr.if_idx())) || resolver.is_some_and(|r| r.recently_passed(client, server)))
+            {
+                processor.leave_tcp_dns(pkt);
+                if handle.send(pkt, addr).is_err() {
+                    send_errors += 1;
+                }
+                continue;
+            }
             let verdict = match catch_unwind(AssertUnwindSafe(|| processor.process(pkt, outbound, now, &mut out))) {
                 Ok(v) => v,
                 Err(_) => {

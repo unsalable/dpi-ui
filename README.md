@@ -36,9 +36,9 @@ Kurulu uygulama sonraki sürümlere kendiliğinden geçer.
 - **Motor bir Windows hizmeti:** arayüz kapalıyken de korur, çökerse kendiliğinden yeniden başlar
   ve trafik hiçbir zaman kesilmez (fail-open).
 - **Akıllı liste:** yalnızca engelli sitelere uygulanır; açılmayan siteleri kendiliğinden öğrenir.
-  Hazır liste Discord, Roblox, Wattpad, Pastebin, Azar ve VPN sitelerini kapsar; kendi sitelerinizi ekleyebilir,
-  hiç dokunulmayacak siteleri (banka gibi) istisna listesine alabilirsiniz. İsterseniz bütün
-  HTTPS trafiğine de uygulanır.
+  Hazır liste Discord, Roblox, Wattpad, Pastebin, Azar ve VPN sitelerini kapsar; URL ya da birden
+  fazla alan adı yapıştırarak kendi sitelerinizi ekleyebilir, hiç dokunulmayacak siteleri (banka
+  gibi) istisna listesine alabilirsiniz. İsterseniz bütün HTTPS trafiğine de uygulanır.
 - **Sağlayıcıya özel hazır yöntemler:** Türk Telekom, Superonline, Vodafone, TürkNet, Kablonet ve
   mobil hatlar (TT Mobil, Turkcell, Vodafone) için önerilen yöntem seçili gelir. Windows'ta 16,
   Mac ve Android'de 6 hazır yöntem vardır; **En iyi yöntemi bul** engelli siteleri her yöntemle

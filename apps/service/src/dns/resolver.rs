@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use engine::IpPacket;
 use windivert::{Address, Handle};
@@ -24,6 +24,8 @@ use super::vpn::VpnDetector;
 const WORKERS: usize = 4;
 const QUEUE: usize = 256;
 const CACHE_ENTRIES: usize = 1024;
+/// Kesilmis (TC) UDP yanitindan sonra istemci ayni sunucuya hemen TCP ile sorar.
+const TCP_FOLLOW_UP: Duration = Duration::from_secs(2);
 
 pub struct DnsJob {
     pub packet: Vec<u8>,
@@ -51,17 +53,38 @@ struct Shared {
     vpn: VpnDetector,
     stats: Arc<DnsStats>,
     opts: Options,
+    passed_to: Arc<PassedQueries>,
+}
+
+/// Sistem DNS'ine birakilan UDP sorgularinin (istemci, sunucu) adresleri. TCP baglantisi
+/// acilirken sorulan ad gorunmez; yerel bir adin UDP sorgusu birakildiysa ardindan gelen TCP
+/// denemesi de ayni sunucuya gitmeli.
+#[derive(Default)]
+struct PassedQueries(Mutex<Vec<(u128, u128, Instant)>>);
+
+impl PassedQueries {
+    fn note(&self, client: u128, server: u128, now: Instant) {
+        let mut list = self.0.lock().unwrap();
+        list.retain(|(c, s, at)| now.saturating_duration_since(*at) < TCP_FOLLOW_UP && (*c, *s) != (client, server));
+        list.push((client, server, now));
+    }
+
+    fn recent(&self, client: u128, server: u128, now: Instant) -> bool {
+        self.0.lock().unwrap().iter().any(|(c, s, at)| (*c, *s) == (client, server) && now.saturating_duration_since(*at) < TCP_FOLLOW_UP)
+    }
 }
 
 pub struct Resolver {
     tx: SyncSender<DnsJob>,
     pub stats: Arc<DnsStats>,
+    passed_to: Arc<PassedQueries>,
 }
 
 impl Resolver {
     pub fn start(handle: Arc<Handle>, client: DohClient, backup: Option<DohClient>, opts: Options, on_health: HealthCallback) -> Self {
         let (tx, rx) = sync_channel::<DnsJob>(QUEUE);
         let stats = Arc::new(DnsStats::default());
+        let passed_to = Arc::new(PassedQueries::default());
         let shared = Arc::new(Shared {
             handle,
             upstreams: Failover::new(std::iter::once(client).chain(backup).map(|c| Box::new(c) as Box<dyn Server>).collect(), Some(on_health)),
@@ -69,6 +92,7 @@ impl Resolver {
             vpn: VpnDetector::default(),
             stats: stats.clone(),
             opts,
+            passed_to: passed_to.clone(),
         });
         let rx = Arc::new(Mutex::new(rx));
         for i in 0..WORKERS {
@@ -76,7 +100,12 @@ impl Resolver {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("dns-{i}")).stack_size(256 * 1024).spawn(move || worker(&shared, &rx));
         }
-        Self { tx, stats }
+        Self { tx, stats, passed_to }
+    }
+
+    /// Bu istemcinin bu sunucuya UDP sorgusu az once sistem DNS'ine birakildi mi?
+    pub fn recently_passed(&self, client: u128, server: u128) -> bool {
+        self.passed_to.recent(client, server, Instant::now())
     }
 
     /// Sorguyu kuyruga koyar. Kuyruk doluysa sorgu cagiranca oldugu gibi gonderilmeli.
@@ -103,6 +132,9 @@ fn worker(s: &Shared, rx: &Mutex<Receiver<DnsJob>>) {
 
 fn pass_through(s: &Shared, job: &DnsJob) {
     s.stats.passed.fetch_add(1, Ordering::Relaxed);
+    if let Some(ip) = IpPacket::parse(&job.packet) {
+        s.passed_to.note(ip.addr_key(&job.packet, true), ip.addr_key(&job.packet, false), Instant::now());
+    }
     let _ = s.handle.send(&job.packet, &job.addr);
 }
 
@@ -206,6 +238,20 @@ pub fn build_reply_packet(query_pkt: &[u8], ip: &IpPacket, dns: &[u8]) -> Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passed_queries_are_remembered_briefly_per_server() {
+        let passed = PassedQueries::default();
+        let t = Instant::now();
+        passed.note(1, 2, t);
+        assert!(passed.recent(1, 2, t + Duration::from_secs(1)));
+        assert!(!passed.recent(1, 3, t), "baska sunucu");
+        assert!(!passed.recent(9, 2, t), "baska istemci");
+        assert!(!passed.recent(1, 2, t + TCP_FOLLOW_UP));
+        passed.note(1, 2, t + Duration::from_secs(1));
+        passed.note(4, 5, t + TCP_FOLLOW_UP);
+        assert_eq!(passed.0.lock().unwrap().len(), 2, "liste buyumemeli");
+    }
 
     #[test]
     fn reply_packet_swaps_endpoints() {
