@@ -7,8 +7,17 @@ description = "Servis ve arayuzun ortak dili: ayar semasi, DNS hazirlari, IPC me
 
 [dependencies]
 engine = { path = "../engine" }
+# ML-DSA-87 dogrulama. Imzalama (default-rng) yalnizca `signing` ozelliginde.
+fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-87"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+signing = ["fips204/default-rng"]
+
+[dev-dependencies]
+# shared'in kendi testleri try_keygen / try_sign kullanir.
+fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-87", "default-rng"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
