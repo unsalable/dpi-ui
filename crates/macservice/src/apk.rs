@@ -1,7 +1,7 @@
 //! Android surumunun guncellemesi: Windows ve Mac'tekiyle ayni imza zinciri, kendi dosyalari.
 //!
 //! 1. GitHub yayinlarinda simdikinden yeni ve imzali Android paketi olan surum aranir.
-//! 2. `update-android.json` gomulu Ed25519 anahtariyla dogrulanir; surum etiketle ayni olmali.
+//! 2. `update-android.json` gomulu ML-DSA-87 anahtariyla dogrulanir; surum etiketle ayni olmali.
 //! 3. `DPI-UI-Android.apk` indirilir; boyutu ve SHA-256'si manifestle birebir eslesmeli.
 //! 4. Kurulumu Android'in paket yukleyicisi yapar (uygulama `INSTALLER`i verir). Android 12+
 //!    uygulamanin kendi kurdugu surumu onay sormadan gunceller; digerlerinde sistem bir kez sorar.
@@ -103,7 +103,7 @@ pub fn prepare(found: &Found, dir: &Path) -> Result<Prepared, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let (mpath, spath) = (dir.join(update::ANDROID_MANIFEST_NAME), dir.join(update::ANDROID_SIGNATURE_NAME));
     http::download(&found.manifest_url, &mpath, 16 * 1024, &allowed)?;
-    http::download(&found.signature_url, &spath, 1024, &allowed)?;
+    http::download(&found.signature_url, &spath, update::MAX_SIGNATURE_BYTES, &allowed)?;
     let json = std::fs::read(&mpath).map_err(|e| e.to_string())?;
     let sig = std::fs::read(&spath).map_err(|e| e.to_string())?;
     let m = verify_signed(&json, &sig, &update::PUBLIC_KEY, &found.version, shared::update::Manifest::check_android)?;

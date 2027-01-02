@@ -4,7 +4,7 @@
 //! acilmaz. Acik arayuzler kurulumdan once kendiliginden kapanir; kurulumdan sonra baslayan
 //! yeni servis onlari kullanicinin oturumunda (kullanicinin kendi yetkisiyle) yeniden acar.
 //!
-//! Dogrulama zinciri: update.json'un Ed25519 imzasi gomulu acik anahtarla dogrulanir ->
+//! Dogrulama zinciri: update.json'un ML-DSA-87 imzasi gomulu acik anahtarla dogrulanir ->
 //! manifestteki surum yayin etiketiyle ayni ve simdiki surumden yeni olmali -> indirilen
 //! paketin boyutu ve SHA-256'si manifestle birebir eslesmeli. Biri tutmazsa dosya silinir.
 //! Paket baslatilmadan hemen once ozet yeniden hesaplanir.
@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use shared::config::{UpdateChannel, UpdateMode};
 use shared::t;
@@ -69,7 +68,7 @@ pub fn spawn_schedule(ctrl: &Arc<Controller>) {
     let weak = Arc::downgrade(ctrl);
     std::thread::Builder::new()
         .name("guncelleme".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
             std::thread::sleep(FIRST_CHECK_DELAY);
             let mut failures = 0usize;
@@ -102,7 +101,7 @@ pub fn request_check(ctrl: &Arc<Controller>, forced: bool) {
     let weak: Weak<Controller> = Arc::downgrade(ctrl);
     std::thread::Builder::new()
         .name("guncelleme-istek".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
             if let Some(ctrl) = weak.upgrade() {
                 run_check(&ctrl, forced);
@@ -154,7 +153,7 @@ pub fn request_install(ctrl: &Arc<Controller>) -> Result<(), String> {
     let weak: Weak<Controller> = Arc::downgrade(ctrl);
     std::thread::Builder::new()
         .name("guncelleme-kur".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
             if let Some(ctrl) = weak.upgrade() {
                 let _ = install(&ctrl, true);
@@ -398,13 +397,12 @@ fn ready(c: &Candidate, m: &Manifest) -> UpdateState {
 /// Imzayi dogrular ve manifesti adaya karsi denetler.
 fn fetch_manifest(c: &Candidate) -> Result<Manifest, String> {
     let json = https::get(&c.manifest_url, "application/octet-stream", 16 * 1024, &mut |_, _| {})?;
-    let sig_text = https::get(&c.signature_url, "application/octet-stream", 1024, &mut |_, _| {})?;
+    let sig_text = https::get(&c.signature_url, "application/octet-stream", update::MAX_SIGNATURE_BYTES, &mut |_, _| {})?;
     verify_manifest(&json, &sig_text, &update::PUBLIC_KEY, &c.version)
 }
 
-pub fn verify_manifest(json: &[u8], sig_text: &[u8], key: &[u8; 32], expected: &Version) -> Result<Manifest, String> {
-    let sig = update::from_hex(&String::from_utf8_lossy(sig_text)).ok_or_else(|| t!("imza dosyası bozuk", "the signature file is corrupt"))?;
-    UnparsedPublicKey::new(&ED25519, key).verify(json, &sig).map_err(|_| t!("güncelleme imzası geçersiz", "invalid update signature"))?;
+pub fn verify_manifest(json: &[u8], sig_text: &[u8], key: &[u8; update::PUBLIC_KEY_LEN], expected: &Version) -> Result<Manifest, String> {
+    update::verify_signature(json, sig_text, key)?;
     let m: Manifest = serde_json::from_slice(json).map_err(|e| t!("manifest okunamadı: {e}", "couldn't read the manifest: {e}"))?;
     m.check(expected)?;
     Ok(m)
@@ -463,14 +461,10 @@ pub fn remember_ready(version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    fn keypair() -> (Ed25519KeyPair, [u8; 32]) {
-        let pk8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pk8.as_ref()).unwrap();
-        let pk: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
-        (pair, pk)
+    fn keypair() -> (Vec<u8>, [u8; update::PUBLIC_KEY_LEN]) {
+        let (pk, sk) = update::generate_keypair().unwrap();
+        (sk, pk)
     }
 
     fn manifest(version: &str) -> Vec<u8> {
@@ -499,15 +493,15 @@ mod tests {
 
     #[test]
     fn accepts_only_correctly_signed_manifests() {
-        let (pair, pk) = keypair();
+        let (sk, pk) = keypair();
         let v = Version::parse("3.0.1").unwrap();
         let json = manifest("3.0.1");
-        let sig = update::to_hex(pair.sign(&json).as_ref());
+        let sig = update::to_hex(&update::sign_message(&sk, &json).unwrap());
         assert!(verify_manifest(&json, sig.as_bytes(), &pk, &v).is_ok());
 
         // Baska anahtarla imzalanmis.
         let (other, _) = keypair();
-        let bad = update::to_hex(other.sign(&json).as_ref());
+        let bad = update::to_hex(&update::sign_message(&other, &json).unwrap());
         assert!(verify_manifest(&json, bad.as_bytes(), &pk, &v).is_err());
 
         // Imzadan sonra degistirilmis manifest.
@@ -518,7 +512,7 @@ mod tests {
 
         // Gecerli imzali ama baska surume ait (eski paketi yeni diye sunma).
         let old = manifest("3.0.0");
-        let old_sig = update::to_hex(pair.sign(&old).as_ref());
+        let old_sig = update::to_hex(&update::sign_message(&sk, &old).unwrap());
         assert!(verify_manifest(&old, old_sig.as_bytes(), &pk, &v).is_err());
 
         assert!(verify_manifest(&json, b"bozuk", &pk, &v).is_err());
@@ -526,7 +520,7 @@ mod tests {
 
     #[test]
     fn embedded_key_is_set() {
-        assert_ne!(update::PUBLIC_KEY, [0u8; 32], "surum imza anahtari gomulu olmali");
+        assert_ne!(update::PUBLIC_KEY, [0u8; update::PUBLIC_KEY_LEN], "surum imza anahtari gomulu olmali");
     }
 
     /// Acilista ag yoksa denetim 6 saat sonraya kalmaz: 2, 5, 15, 30 dk, sonra saatte bir.
@@ -571,6 +565,23 @@ mod tests {
         cleanup_installed_in(&dir, &current);
         assert!(installer.exists() && marker.exists(), "kurulmamis yeni surum silinmemeli");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ML-DSA-87 dogrulamasi 256 KiB yiginda tasiyor; 1 MiB is parcaciginda `verify_manifest` bitmeli.
+    #[test]
+    fn verify_manifest_fits_on_one_mib_stack() {
+        let (sk, pk) = keypair();
+        let v = Version::parse("3.0.1").unwrap();
+        let json = manifest("3.0.1");
+        let sig = update::to_hex(&update::sign_message(&sk, &json).unwrap());
+        let result = std::thread::Builder::new()
+            .name("imza-yigin".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || verify_manifest(&json, sig.as_bytes(), &pk, &v))
+            .unwrap()
+            .join()
+            .expect("1 MiB yiginda imza dogrulamasi tasmamali");
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

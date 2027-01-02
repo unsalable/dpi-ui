@@ -1,7 +1,7 @@
 //! Mac surumunun guncellemesi: Windows'takiyle ayni imza zinciri, kendi dosyalari.
 //!
 //! 1. GitHub yayinlarinda simdikinden yeni ve Mac paketi olan surum aranir.
-//! 2. `update-mac.json` gomulu Ed25519 anahtariyla dogrulanir; surum etiketle ayni olmali.
+//! 2. `update-mac.json` gomulu ML-DSA-87 anahtariyla dogrulanir; surum etiketle ayni olmali.
 //! 3. `DPI-UI-Mac.zip` indirilir; boyutu ve SHA-256'si manifestle birebir eslesmeli.
 //! 4. Kurulum: paket acilir, kucuk bir kabuk betigi uygulama kapanmasini bekleyip yeni
 //!    `DPI UI.app`'i eskisinin yerine koyar ve uygulamayi yeniden acar. Yonetici gerekmez
@@ -13,7 +13,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ring::signature::{ED25519, UnparsedPublicKey};
 use shared::t;
 use shared::update::{self, Manifest, RELEASES_API, Release, Version};
 
@@ -68,7 +67,7 @@ pub fn pick(current: &Version, releases: &[Release], include_prerelease: bool) -
 }
 
 /// Imzayi dogrular ve manifesti adaya karsi denetler (Mac paketi).
-pub fn verify_manifest(json: &[u8], sig_text: &[u8], key: &[u8; 32], expected: &Version) -> Result<Manifest, String> {
+pub fn verify_manifest(json: &[u8], sig_text: &[u8], key: &[u8; update::PUBLIC_KEY_LEN], expected: &Version) -> Result<Manifest, String> {
     verify_signed(json, sig_text, key, expected, Manifest::check_mac)
 }
 
@@ -76,12 +75,11 @@ pub fn verify_manifest(json: &[u8], sig_text: &[u8], key: &[u8; 32], expected: &
 pub fn verify_signed(
     json: &[u8],
     sig_text: &[u8],
-    key: &[u8; 32],
+    key: &[u8; update::PUBLIC_KEY_LEN],
     expected: &Version,
     check: fn(&Manifest, &Version) -> Result<(), String>,
 ) -> Result<Manifest, String> {
-    let sig = update::from_hex(&String::from_utf8_lossy(sig_text)).ok_or_else(|| t!("imza dosyası bozuk", "the signature file is corrupt"))?;
-    UnparsedPublicKey::new(&ED25519, key).verify(json, &sig).map_err(|_| t!("güncelleme imzası geçersiz", "invalid update signature"))?;
+    update::verify_signature(json, sig_text, key)?;
     let m: Manifest = serde_json::from_slice(json).map_err(|e| t!("manifest okunamadı: {e}", "couldn't read the manifest: {e}"))?;
     check(&m, expected)?;
     Ok(m)
@@ -181,7 +179,7 @@ pub fn prepare(found: &Found, signed: &Signed, dir: &Path) -> Result<Prepared, S
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let (mpath, spath) = (dir.join(update::MAC_MANIFEST_NAME), dir.join(update::MAC_SIGNATURE_NAME));
     download(&signed.manifest_url, &mpath, 16 * 1024)?;
-    download(&signed.signature_url, &spath, 1024)?;
+    download(&signed.signature_url, &spath, update::MAX_SIGNATURE_BYTES)?;
     let json = std::fs::read(&mpath).map_err(|e| e.to_string())?;
     let sig = std::fs::read(&spath).map_err(|e| e.to_string())?;
     let m = verify_manifest(&json, &sig, &update::PUBLIC_KEY, &found.version)?;
@@ -286,8 +284,6 @@ pub fn install(zip: &Path, dir: &Path, bundle: &Path, pid: u32, background: bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     fn release(tag: &str, assets: &[&str], pre: bool) -> Release {
         let json = format!(
@@ -325,15 +321,12 @@ mod tests {
 
     #[test]
     fn manifest_must_be_signed_and_match() {
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let key: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+        let (key, sk) = update::generate_keypair().unwrap();
         let v = Version::parse("3.2.0").unwrap();
         let m = |file: &str, version: &str| {
             serde_json::to_vec(&Manifest { version: version.into(), file: file.into(), size: 10, sha256: "a".repeat(64) }).unwrap()
         };
-        let sign = |json: &[u8]| update::to_hex(pair.sign(json).as_ref());
+        let sign = |json: &[u8]| update::to_hex(&update::sign_message(&sk, json).unwrap());
 
         let good = m(update::MAC_PACKAGE_NAME, "3.2.0");
         assert!(verify_manifest(&good, sign(&good).as_bytes(), &key, &v).is_ok());

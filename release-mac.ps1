@@ -7,7 +7,7 @@
 # Kullanim:
 #   powershell -ExecutionPolicy Bypass -File release-mac.ps1 -Tag v3.2.0
 #
-# Imza anahtari varsayilan olarak %USERPROFILE%\.dpi-ui\release-signing.pk8 (depoda DEGIL).
+# Imza anahtari varsayilan olarak %USERPROFILE%\.dpi-ui\release-signing.pk8 (ML-DSA-87 ozel anahtar; depoda DEGIL).
 # Not: dosya bilerek yalnizca ASCII karakter icerir.
 param(
     [Parameter(Mandatory = $true)] [string] $Tag,

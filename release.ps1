@@ -17,7 +17,7 @@
 # Yayin yayimlaninca GitHub'in Mac makinesi Mac paketini derleyip yayina ekler (mac-release.yml);
 # betik sonunda onu bekler ve yerel anahtarla imzalar (release-mac.ps1, ~10 dk).
 #
-# Imza anahtari varsayilan olarak %USERPROFILE%\.dpi-ui\release-signing.pk8 (depoda DEGIL).
+# Imza anahtari varsayilan olarak %USERPROFILE%\.dpi-ui\release-signing.pk8 (ML-DSA-87 ozel anahtar; depoda DEGIL).
 # Not: dosya bilerek yalnizca ASCII karakter icerir.
 param(
     [Parameter(Mandatory = $true)] [string] $Version,
