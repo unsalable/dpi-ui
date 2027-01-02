@@ -47,8 +47,8 @@ Kurulu uygulama sonraki sürümlere kendiliğinden geçer.
   Cloudflare, Google, Quad9, AdGuard, Yandex, OpenDNS, Cloudflare Aile, CleanBrowsing,
   Control D ve DNS.SB hazırdır, özel sunucu eklenebilir, hız ölçümü hangisinin o hatta en hızlı
   olduğunu gösterir ve durdurulabilir. (Mullvad'ın herkese açık DNS'i Kasım 2026'da kapandığı için kaldırıldı.)
-- **Detaylı hız testi:** o anki yöntem ve DNS ile YouTube, Google, Netflix, Prime Video,
-  TikTok, Instagram, Steam, Kick, Spotify ve X'e erişim süresi ölçülür.
+- **Detaylı hız testi:** o anki yöntem ve DNS ile Discord ve popüler sitelerin yanında, ayarlardan
+  açık olan hazır liste kategorilerindeki ve kendi eklediğiniz sitelere erişim süresi ölçülür.
 - **Reklam engelleyici (Android):** kendi anahtarıyla açılır, DPI kapalıyken de çalışır. Reklam ve
   izleme sunucularına giden bağlantıları bütün uygulamalarda keser.
 - **Çakışma uyarısı:** aynı anda çalışan GoodbyeDPI ya da zapret'i fark edip bildirir.
@@ -292,8 +292,8 @@ Android (8+, 64-bit) with the same interface.
   reaches it through the system proxy setting (macOS) or Android's VPN interface.
 - Applied only to blocked sites, with encrypted DNS (DoH/DoT) and presets per provider.
   Mullvad public DNS was removed after it shut down in November 2026. The DNS speed test
-  can be stopped, and Detailed speed test measures YouTube, Google, Netflix, Prime Video,
-  TikTok, Instagram, Steam, Kick, Spotify and X with the current DNS.
+  can be stopped, and Detailed speed test measures Discord, popular sites, enabled preset
+  categories and your custom sites with the current method and DNS.
 - Android: a built-in ad blocker with its own switch; it works with the bypass on or off.
 - No traffic is sent to any server. Updates install only after an Ed25519 signature check.
 
