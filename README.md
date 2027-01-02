@@ -172,7 +172,7 @@ Motor hizmeti Windows açılınca, oturum açılınca, uygulama açılınca ve a
 sürümlerine bakar (ağ henüz hazır değilse 2, 5, 15, 30 dakika sonra yeniden dener). Yeni sürüm varsa
 kurulum paketini indirir ve şu zinciri doğrular:
 
-1. `update.json` (sürüm, boyut, SHA-256) uygulamaya gömülü Ed25519 açık anahtarıyla imzalı olmalı,
+1. `update.json` (sürüm, boyut, SHA-256) uygulamaya gömülü ML-DSA-87 (FIPS 204) açık anahtarıyla imzalı olmalı,
 2. manifestteki sürüm yayın etiketiyle aynı ve yüklü sürümden yeni olmalı,
 3. indirilen paketin boyutu ve SHA-256'sı manifestle birebir eşleşmeli.
 
@@ -182,6 +182,8 @@ Windows onay (UAC) sormaz, ekranda kurulum penceresi açılmaz. Açık pencere v
 yetkisiyle yeniden açar. Kurulum tutmazsa eski hizmet geri gelir ve o sürüm otomatik olarak yeniden
 denenmez. Ayarlardan "Güncellemeleri otomatik yükle" kapatılırsa kurulum Hakkında sayfasından elle
 başlatılır (yine onay sorulmaz). 3.0.3 ve öncesinden yükseltirken Windows son bir kez onay ister.
+3.1.9 ve önceki sürümler Ed25519 doğrulaması kullandığından, ML-DSA-87 imza geçişinde bir kez elle
+güncelleme gerekir.
 
 **macOS:** güncellemeler aynı imza zinciriyle gelir. Yayına `DPI-UI-Mac.zip` ve imzalı
 `update-mac.json` eklenir; uygulama paketi yalnızca imza ve SHA-256 tutarsa indirir, kendi
@@ -266,7 +268,7 @@ Canlı motor testi (yönetici terminali, uygulamada bağlantı kesikken):
 
 ## Sürüm yayınlama
 
-İmza anahtarı depoda değildir; yalnızca yayın yapan bilgisayarda
+ML-DSA-87 imza anahtarı depoda değildir; yalnızca yayın yapan bilgisayarda
 (`%USERPROFILE%\.dpi-ui\release-signing.pk8`) durur. Android paketinin imza anahtarı da orada
 (`android-release.jks` ve şifresi `android-release.pass`); kaybolursa yüklü Android uygulamaları yeni
 sürümü kabul etmez.
@@ -295,7 +297,7 @@ Android (8+, 64-bit) with the same interface.
   can be stopped, and Detailed speed test measures YouTube, Google, Netflix, Prime Video,
   TikTok, Instagram, Steam, Kick, Spotify and X with the current DNS.
 - Android: a built-in ad blocker with its own switch; it works with the bypass on or off.
-- No traffic is sent to any server. Updates install only after an Ed25519 signature check.
+- No traffic is sent to any server. Updates install only after an ML-DSA-87 (FIPS 204) signature check.
 
 Download from [Releases](https://github.com/unsalable/dpi-ui/releases/latest). To switch the
 interface to English: Settings → Appearance → Language.
