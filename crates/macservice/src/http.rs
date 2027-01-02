@@ -10,10 +10,15 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use shared::update::{DOWNLOAD_PACE, MAX_SLOW_SWITCHES, Pace, PaceMeter, content_range_start};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_REDIRECTS: usize = 5;
+/// Indirme sirasinda kopan baglanti en fazla bu kadar yenilenir.
+const MAX_ERRORS: usize = 2;
+/// Hizi izlenen indirmede bu kadar hic veri gelmezse baglanti takilmis sayilir.
+const STALL_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub struct Options<'a> {
     /// Istek bu yerel proxy uzerinden (HTTP CONNECT) gider; yoksa dogrudan.
@@ -24,11 +29,15 @@ pub struct Options<'a> {
     pub headers: &'a [(&'a str, &'a str)],
     /// Yalnizca durum satiri: govde okunmaz (sunucuya ulasildi mi?).
     pub head_only: bool,
+    /// Dosyanin bu baytindan sonrasi istenir; sunucu parca vermezse istek hata doner.
+    pub resume_from: u64,
+    /// Govde bundan yavas gelirse istek hata doner.
+    pub pace: Option<Pace>,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { proxy: None, deadline: Duration::from_secs(20), max_body: 4 * 1024 * 1024, headers: &[], head_only: false }
+        Self { proxy: None, deadline: Duration::from_secs(20), max_body: 4 * 1024 * 1024, headers: &[], head_only: false, resume_from: 0, pace: None }
     }
 }
 
@@ -137,8 +146,9 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
     let name = ServerName::try_from(host.to_owned()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "geçersiz sunucu adı"))?;
     let conn = ClientConnection::new(tls_config(), name).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, tcp);
-    tls.sock.set_read_timeout(Some(deadline.left()?))?;
-    tls.sock.set_write_timeout(Some(deadline.left()?))?;
+    let wait = |deadline: &Deadline| deadline.left().map(|l| if opts.pace.is_some() { l.min(STALL_TIMEOUT) } else { l });
+    tls.sock.set_read_timeout(Some(wait(&deadline)?))?;
+    tls.sock.set_write_timeout(Some(wait(&deadline)?))?;
 
     let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     if !opts.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding")) {
@@ -146,6 +156,9 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
     }
     if !opts.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
         req.push_str("User-Agent: DPI-UI\r\n");
+    }
+    if opts.resume_from > 0 {
+        req.push_str(&format!("Range: bytes={}-\r\n", opts.resume_from));
     }
     for (n, v) in opts.headers {
         req.push_str(&format!("{n}: {v}\r\n"));
@@ -159,6 +172,9 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
     let encoding = header(&head, "content-encoding").map(str::to_ascii_lowercase);
     if opts.head_only || !(200..300).contains(&status) {
         return Ok(Head { status, location, encoding });
+    }
+    if opts.resume_from > 0 && (status != 206 || header(&head, "content-range").and_then(content_range_start) != Some(opts.resume_from)) {
+        return Err(io::Error::other("sunucu kalan parçayı vermedi"));
     }
 
     let chunked = header(&head, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
@@ -181,8 +197,9 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
     let first_len = take(first.len(), 0);
     emit(&first[..first_len], &mut raw, &mut written)?;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut meter = opts.pace.map(|p| PaceMeter::new(p, Instant::now()));
     while length.is_none_or(|l| written < l) {
-        tls.sock.set_read_timeout(Some(deadline.left()?))?;
+        tls.sock.set_read_timeout(Some(wait(&deadline)?))?;
         let n = match tls.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -193,6 +210,9 @@ fn request(url: &str, opts: &Options<'_>, sink: &mut dyn Write) -> io::Result<He
         };
         let n = take(n, written);
         emit(&buf[..n], &mut raw, &mut written)?;
+        if length != Some(written) && meter.as_mut().is_some_and(|m| m.too_slow(n, Instant::now())) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
     }
     if length.is_some_and(|l| written < l) {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "yanıt yarım kaldı"));
@@ -244,12 +264,38 @@ pub fn get_following(url: &str, opts: &Options<'_>, allowed: &dyn Fn(&str) -> bo
     Err("çok fazla yönlendirme".into())
 }
 
-/// Yonlendirmeleri izleyerek dosyaya indirir; basarisizsa yarim dosya silinir.
+/// Yonlendirmeleri izleyerek dosyaya indirir; yavas kalan ya da kopan baglanti birakilip kaldigi
+/// yerden surer. Basarisizsa yarim dosya silinir.
 pub fn download(url: &str, dest: &Path, max: u64, allowed: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    download_paced(url, dest, max, DOWNLOAD_PACE, allowed)
+}
+
+fn download_paced(url: &str, dest: &Path, max: u64, pace: Pace, allowed: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    let started = Instant::now();
     let result = (|| {
         let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-        let opts = Options { deadline: Duration::from_secs(600), max_body: max, ..Options::default() };
-        get_following(url, &opts, allowed, &mut file)?;
+        let (mut tries, mut without_data) = (0, 0);
+        loop {
+            let have = file.metadata().map_err(|e| e.to_string())?.len();
+            let opts = Options {
+                deadline: Duration::from_secs(600).saturating_sub(started.elapsed()),
+                max_body: max.saturating_sub(have),
+                resume_from: have,
+                pace: (tries < MAX_SLOW_SWITCHES).then_some(pace),
+                ..Options::default()
+            };
+            match get_following(url, &opts, allowed, &mut file) {
+                Ok(_) => break,
+                Err(e) => {
+                    let got = file.metadata().map_err(|e| e.to_string())?.len() > have;
+                    without_data = if got { 0 } else { without_data + 1 };
+                    if tries >= MAX_SLOW_SWITCHES || without_data > MAX_ERRORS {
+                        return Err(e);
+                    }
+                    tries += 1;
+                }
+            }
+        }
         file.sync_all().map_err(|e| e.to_string())
     })();
     if result.is_err() {
@@ -302,5 +348,23 @@ mod tests {
         let p = proxy::Proxy::start(proxy::Options::new(0, proxy::presets::TLS_RECORD.desync(), Arc::new(proxy::SystemResolver))).unwrap();
         assert!(crate::search::native(p.local_addr(), "https://example.com/"));
         assert!(!crate::search::native(p.local_addr(), "https://yok.invalid/"));
+    }
+
+    /// Gercek yayin: her baglanti hemen birakilsa da parcalar dogru birlesir.
+    #[test]
+    #[ignore = "internet ister"]
+    fn resumed_download_is_intact() {
+        let base = format!("https://github.com/{}/releases/download/v3.1.9", shared::update::REPO);
+        let dir = std::env::temp_dir().join(format!("dpi-ui-indirme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (json, package) = (dir.join("m.json"), dir.join("paket"));
+        download(&format!("{base}/update.json"), &json, 16 * 1024, &shared::update::allowed_host).unwrap();
+        let m: shared::update::Manifest = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+        let pace = Pace { min_bytes_per_sec: u64::MAX, window: Duration::from_millis(20) };
+        download_paced(&format!("{base}/{}", m.file), &package, m.size, pace, &shared::update::allowed_host).unwrap();
+        let data = std::fs::read(&package).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(data.len() as u64, m.size);
+        assert_eq!(shared::update::to_hex(ring::digest::digest(&ring::digest::SHA256, &data).as_ref()), m.sha256);
     }
 }

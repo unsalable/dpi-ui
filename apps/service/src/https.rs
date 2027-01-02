@@ -4,14 +4,19 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use shared::t;
+use shared::update::{DOWNLOAD_PACE, MAX_SLOW_SWITCHES, Pace, PaceMeter, content_range_start};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hizi izlenen indirmede bu kadar hic veri gelmezse baglanti takilmis sayilir.
+const STALL_TIMEOUT: Duration = Duration::from_secs(4);
+/// Indirme sirasinda kopan baglanti en fazla bu kadar yenilenir.
+const MAX_ERRORS: usize = 2;
 const MAX_HEADER: usize = 32 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
@@ -54,10 +59,47 @@ fn parse(url: &str) -> Result<Url, String> {
 
 /// `url`'yi indirir; govde `max` bayttan buyukse hata. `progress(okunan, toplam)`.
 pub fn get(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    follow(url, accept, max, Attempt::default(), &mut body, progress)?;
+    Ok(body)
+}
+
+/// Buyuk dosya: `get` gibi, ama yavas kalan ya da kopan baglanti birakilip kaldigi yerden surer.
+pub fn download(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>, String> {
+    download_paced(url, accept, max, DOWNLOAD_PACE, progress)
+}
+
+fn download_paced(url: &str, accept: &str, max: u64, pace: Pace, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let (mut slow, mut errors) = (0, 0);
+    loop {
+        let attempt = Attempt { number: slow + errors, pace: (slow < MAX_SLOW_SWITCHES).then_some(pace) };
+        match follow(url, accept, max, attempt, &mut body, progress) {
+            Ok(true) => return Ok(body),
+            Ok(false) => {
+                slow += 1;
+                crate::info!("Güncelleme indirmesi yavaş; yeni bağlantıyla {} KB'den sürüyor.", body.len() / 1024);
+            }
+            Err(e) if errors >= MAX_ERRORS => return Err(e),
+            Err(_) => errors += 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Attempt {
+    /// Her denemede sunucunun siradaki adresi kullanilir.
+    number: usize,
+    pace: Option<Pace>,
+}
+
+/// Yonlendirmeleri izler; `false`: baglanti yavas oldugu icin birakildi (`body` o ana kadar inen).
+fn follow(url: &str, accept: &str, max: u64, attempt: Attempt, body: &mut Vec<u8>, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<bool, String> {
     let mut current = url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
-        match fetch(&current, accept, max, progress)? {
-            Fetched::Body(b) => return Ok(b),
+        match fetch(&current, accept, max, attempt, body, progress)? {
+            Fetched::Done => return Ok(true),
+            Fetched::Slow => return Ok(false),
             Fetched::Redirect(to) => current = to,
         }
     }
@@ -65,31 +107,53 @@ pub fn get(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Opti
 }
 
 enum Fetched {
-    Body(Vec<u8>),
+    Done,
+    Slow,
     Redirect(String),
 }
 
-fn fetch(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Fetched, String> {
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+}
+
+/// `body` doluysa kalani ister (Range) ve sonuna ekler.
+fn fetch(
+    url: &str,
+    accept: &str,
+    max: u64,
+    attempt: Attempt,
+    body: &mut Vec<u8>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Fetched, String> {
     let u = parse(url)?;
-    let addr = (u.host.as_str(), u.port)
+    let addrs: Vec<_> = (u.host.as_str(), u.port)
         .to_socket_addrs()
         .map_err(|e| t!("{} çözümlenemedi: {e}", "couldn't resolve {}: {e}", u.host))?
-        .next()
-        .ok_or_else(|| t!("{} için adres yok", "no address for {}", u.host))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(t!("{} için adres yok", "no address for {}", u.host));
+    }
+    let addr = addrs[attempt.number % addrs.len()];
     let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| t!("{} bağlantısı: {e}", "connection to {}: {e}", u.host))?;
-    tcp.set_read_timeout(Some(IO_TIMEOUT)).ok();
-    tcp.set_write_timeout(Some(IO_TIMEOUT)).ok();
+    let timeout = if attempt.pace.is_some() { STALL_TIMEOUT } else { IO_TIMEOUT };
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
     let name = ServerName::try_from(u.host.clone()).map_err(|_| t!("geçersiz sunucu adı", "invalid server name"))?;
     let conn = ClientConnection::new(tls()?, name).map_err(|e| e.to_string())?;
     let mut s = StreamOwned::new(conn, tcp);
 
+    let range = if body.is_empty() { String::new() } else { format!("Range: bytes={}-\r\n", body.len()) };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: DPI-UI/{}\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: DPI-UI/{}\r\nAccept: {accept}\r\nAccept-Encoding: identity\r\n{range}Connection: close\r\n\r\n",
         u.path,
         u.host,
         shared::VERSION
     );
-    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    match s.write_all(req.as_bytes()) {
+        Ok(()) => {}
+        Err(e) if attempt.pace.is_some() && timed_out(&e) => return Ok(Fetched::Slow),
+        Err(e) => return Err(e.to_string()),
+    }
 
     // Baslik.
     let mut head = Vec::with_capacity(4096);
@@ -101,6 +165,7 @@ fn fetch(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option
         match s.read(&mut byte) {
             Ok(0) => return Err(t!("bağlantı erken kapandı", "the connection closed early")),
             Ok(_) => head.push(byte[0]),
+            Err(e) if attempt.pace.is_some() && timed_out(&e) => return Ok(Fetched::Slow),
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -117,17 +182,20 @@ fn fetch(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option
         let to = header("location").ok_or_else(|| t!("yönlendirme adresi yok", "no redirect address"))?;
         return Ok(Fetched::Redirect(to));
     }
-    if status != 200 {
-        return Err(t!("sunucu {status} döndü", "the server returned {status}"));
+    match status {
+        // Sunucu parcayi degil dosyanin tamamini yolluyor.
+        200 => body.clear(),
+        206 if header("content-range").and_then(|v| content_range_start(&v)) == Some(body.len() as u64) => {}
+        _ => return Err(t!("sunucu {status} döndü", "the server returned {status}")),
     }
 
     // Govde: chunked, Content-Length ya da baglanti kapanana kadar.
     let chunked = header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let length: Option<u64> = header("content-length").and_then(|v| v.parse().ok());
+    let length: Option<u64> = header("content-length").and_then(|v| v.parse::<u64>().ok()).and_then(|l| l.checked_add(body.len() as u64));
     if length.is_some_and(|l| l > max) {
         return Err(t!("dosya beklenenden büyük", "the file is larger than expected"));
     }
-    let mut body = Vec::with_capacity(length.unwrap_or(64 * 1024).min(max) as usize);
+    body.reserve((length.unwrap_or(64 * 1024).min(max) as usize).saturating_sub(body.len()));
     let mut buf = vec![0u8; 64 * 1024];
     if chunked {
         let mut raw = Vec::new();
@@ -145,9 +213,10 @@ fn fetch(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option
                 Err(e) => return Err(e.to_string()),
             }
         }
-        body = dechunk(&raw)?;
+        *body = dechunk(&raw)?;
         progress(body.len() as u64, Some(body.len() as u64));
     } else {
+        let mut meter = attempt.pace.filter(|_| length.is_some()).map(|p| PaceMeter::new(p, Instant::now()));
         loop {
             if length.is_some_and(|l| body.len() as u64 >= l) {
                 break;
@@ -160,7 +229,12 @@ fn fetch(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option
                         return Err(t!("dosya beklenenden büyük", "the file is larger than expected"));
                     }
                     progress(body.len() as u64, length);
+                    let done = length == Some(body.len() as u64);
+                    if !done && meter.as_mut().is_some_and(|m| m.too_slow(n, Instant::now())) {
+                        return Ok(Fetched::Slow);
+                    }
                 }
+                Err(e) if meter.is_some() && timed_out(&e) => return Ok(Fetched::Slow),
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(e.to_string()),
             }
@@ -171,7 +245,7 @@ fn fetch(url: &str, accept: &str, max: u64, progress: &mut dyn FnMut(u64, Option
             }
         }
     }
-    Ok(Fetched::Body(body))
+    Ok(Fetched::Done)
 }
 
 fn dechunk(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -201,6 +275,28 @@ mod tests {
     fn decodes_chunked_bodies() {
         assert_eq!(dechunk(b"4\r\nWiki\r\n6;x=y\r\npedia \r\n0\r\n\r\n").unwrap(), b"Wikipedia ");
         assert!(dechunk(b"ff\r\nkisa").is_err());
+    }
+
+    /// Gercek yayin: her baglanti hemen birakilsa da parcalar dogru birlesir.
+    #[test]
+    #[ignore = "internet ister"]
+    fn resumed_download_is_intact() {
+        let base = format!("https://github.com/{}/releases/download/v3.1.9", shared::update::REPO);
+        let json = get(&format!("{base}/update.json"), "*/*", 16 * 1024, &mut |_, _| {}).unwrap();
+        let m: shared::update::Manifest = serde_json::from_slice(&json).unwrap();
+        let pace = Pace { min_bytes_per_sec: u64::MAX, window: Duration::from_millis(20) };
+        let mut last = 0;
+        let data = download_paced(&format!("{base}/{}", m.file), "*/*", m.size, pace, &mut |got, total| {
+            assert_eq!(total, Some(m.size));
+            assert!(got > last, "ilerleme geri gitmemeli");
+            last = got;
+        })
+        .unwrap();
+        assert_eq!(data.len() as u64, m.size);
+        assert_eq!(shared::update::to_hex(ring::digest::digest(&ring::digest::SHA256, &data).as_ref()), m.sha256);
+        let start = Instant::now();
+        download(&format!("{base}/{}", m.file), "*/*", m.size, &mut |_, _| {}).unwrap();
+        println!("normal indirme {:?}", start.elapsed());
     }
 
     #[test]

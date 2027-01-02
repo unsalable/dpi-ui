@@ -101,17 +101,28 @@ fn download(url: &str, dest: &Path, max: u64) -> Result<(), String> {
     if !host_of(url).is_some_and(update::allowed_host) {
         return Err(t!("beklenmeyen indirme adresi", "unexpected download address"));
     }
-    let out = Command::new("/usr/bin/curl")
-        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "600", "--max-filesize"])
-        .arg(max.to_string())
-        .arg("-o")
-        .arg(dest)
-        .arg(url)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(dest);
-        return Err(t!("indirilemedi: {}", "couldn't download: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    // Takilan baglantiyi curl birakir (28); kaldigi yerden yeni baglantiyla surer. Son denemede
+    // hiz sinanmaz: hat yavastir.
+    let pace = update::DOWNLOAD_PACE;
+    let _ = std::fs::remove_file(dest);
+    for attempt in 0..=update::MAX_SLOW_SWITCHES {
+        let last = attempt == update::MAX_SLOW_SWITCHES;
+        let mut curl = Command::new("/usr/bin/curl");
+        curl.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "600", "--max-filesize"]).arg(max.to_string());
+        if !last {
+            curl.args(["--speed-limit", &pace.min_bytes_per_sec.to_string(), "--speed-time", &pace.window.as_secs().to_string()]);
+        }
+        if std::fs::metadata(dest).is_ok_and(|m| m.len() > 0) {
+            curl.args(["-C", "-"]);
+        }
+        let out = curl.arg("-o").arg(dest).arg(url).output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if last || out.status.code() != Some(28) {
+            let _ = std::fs::remove_file(dest);
+            return Err(t!("indirilemedi: {}", "couldn't download: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
     }
     Ok(())
 }
