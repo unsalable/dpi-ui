@@ -244,13 +244,14 @@ impl Ctx {
         self.client.borrow().clone()
     }
 
-    /// Gonderilen ayari yanki takibine ekler (en cok 16; eskiler dusurulur).
+    /// Gonderilen ayari yanki takibine ekler (en cok 16; eskiler dusurulur). Hizmet ayari
+    /// duzelterek (or. site listesini siralayarak) yankiladigi icin duzeltilmis hali tutulur.
     fn track_in_flight(&self, cfg: &AppConfig) {
         let mut q = self.in_flight_configs.borrow_mut();
         while q.len() >= 16 {
             q.pop_front();
         }
-        q.push_back(cfg.clone());
+        q.push_back(cfg.clone().sanitized());
     }
 
     fn clear_in_flight(&self) {
@@ -282,7 +283,7 @@ impl Ctx {
             return;
         };
         f(&mut cfg);
-        self.apply_config(cfg.clone());
+        self.apply_config(cfg.clone().sanitized());
         self.track_in_flight(&cfg);
         client.request(Request::SetConfig { config: Box::new(cfg) }, |r| {
             if let Response::Error { message } = r {
@@ -2220,6 +2221,25 @@ mod tests {
         ctx.on_incoming(Incoming::Event(Event::Config { config: Box::new(external.clone()) }));
         assert_eq!(ctx.config.borrow().as_ref().unwrap(), &external);
         assert!(ctx.in_flight_configs.borrow().is_empty());
+    }
+
+    /// Hizmet site listesini siralayip yankilar: alfabetik olmayan eklemelerde de eski yanki taninmali.
+    #[test]
+    fn reordered_echo_from_the_service_is_still_recognized() {
+        let h = crate::uitest::Harness::new(1.0);
+        let ctx = Ctx::new(&h.app, Prefs::default(), true);
+        ctx.connected.set(true);
+        *ctx.client.borrow_mut() = Some(Client::disconnected_for_test());
+        ctx.apply_config(AppConfig::default().sanitized());
+
+        let mut first = ctx.config.borrow().clone().unwrap();
+        first.scope.targets = vec!["z.example.com".into(), "a.example.com".into()];
+        let sent = first.scope.targets.clone();
+        ctx.edit(move |c| c.scope.targets = sent);
+        ctx.edit(|c| c.scope.targets.push("b.example.com".into()));
+        ctx.on_incoming(Incoming::Event(Event::Config { config: Box::new(first.sanitized()) }));
+        assert_eq!(ctx.config.borrow().as_ref().unwrap().scope.targets, ["a.example.com", "b.example.com", "z.example.com"]);
+        assert_eq!(ctx.in_flight_configs.borrow().len(), 1);
     }
 
     #[test]

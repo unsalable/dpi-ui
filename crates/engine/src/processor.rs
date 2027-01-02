@@ -64,6 +64,21 @@ impl Redirect {
     }
 }
 
+/// TCP/53 yonlendirmesinin ayarlari; sifreli DNS'in kullanici ayarlariyla ayni anlamda.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpDnsPolicy {
+    /// Secili sunucunun TCP portu yanit vermezse sorgu asil hedefine birakilir.
+    pub fallback_to_system: bool,
+    /// VPN arayuzunden cikan sorgulara dokunulmaz (arayuzu bilen cagiran uygular).
+    pub skip_on_vpn: bool,
+}
+
+impl Default for TcpDnsPolicy {
+    fn default() -> Self {
+        Self { fallback_to_system: true, skip_on_vpn: true }
+    }
+}
+
 /// UDP yonlendirme portunun TCP karsiligi: 5353 dinleyen cozuculer TCP'yi de
 /// 5353'ten verir; diger tum portlar (or. Yandex 1253) TCP/53'e duser. Boylece
 /// TCP/53, ISS'ye sizmak yerine secili cozucuye gider (sifreli kipteki
@@ -115,12 +130,17 @@ const MIN_HOPS: i32 = 3;
 const TABLE_LIMIT: usize = 4096;
 const ENTRY_LIFETIME_MS: u64 = 120_000;
 
-/// Buyuk ClientHello'nun devam paketi olabilecek en buyuk TCP payload'u. Toplu
-/// yukleme (MSS boyutunda) paketleri bunun ustunde kalir ve hic yakalanmaz.
-/// 1400 bir takas: MSS'e yakin devam parcalarinin cogunu yakalar, karsiliginda
-/// ayni boyuttaki toplu yukleme paketleri de kullanici moduna cikar; daha buyuk
-/// akislar filtreye hic girmez.
-pub const MAX_CONTINUATION_PAYLOAD: usize = 1400;
+/// Buyuk ClientHello'nun devam paketi olabilecek en buyuk TCP payload'u. Bu boyuta kadar
+/// her paket yakalanir.
+pub const MAX_CONTINUATION_PAYLOAD: usize = 1200;
+
+/// Bundan buyuk devam paketleri yalnizca PSH tasiyorsa (gonderimin son parcasi) yakalanir.
+/// Bircok sunucu MSS'i 1400 ve altinda tutar (Cloudflare 1400, Meta 1392): bayraga bakilmazsa
+/// oralara yuklenen dosyalarin butun paketleri kullanici moduna cikar.
+pub const MAX_PUSHED_CONTINUATION_PAYLOAD: usize = 1400;
+
+/// Secili sunucunun TCP/53'u yanit vermediyse yeni baglantilar bu sure asil hedefine gider.
+const TCP_DNS_RETRY_MS: u64 = 60_000;
 
 const PENDING_LIMIT: usize = 64;
 const PENDING_LIFETIME_MS: u64 = 3_000;
@@ -194,6 +214,9 @@ struct TcpDnsMapping {
     addr: [u8; 16],
     port: u16,
     tick: u64,
+    /// Baglantiyi acan SYN: ayni SYN'in yeniden gonderimi sunucunun sustugunu gosterir.
+    seq: u32,
+    opened: u64,
     client_fin: bool,
     server_fin: bool,
     answered: bool,
@@ -203,6 +226,9 @@ pub struct Processor {
     cfg: DpiConfig,
     dns: DnsMode,
     tcp_dns_fallback: Option<Redirect>,
+    tcp_dns_policy: TcpDnsPolicy,
+    /// Bu ana kadar secili sunucunun TCP/53'u ulasilamaz sayilir.
+    tcp_dns_down_until: u64,
     scope: Scope,
     stats: Stats,
     ttl: HashMap<FlowKey, TtlRecord>,
@@ -230,6 +256,8 @@ impl Processor {
             cfg: cfg.sanitized(),
             dns,
             tcp_dns_fallback: None,
+            tcp_dns_policy: TcpDnsPolicy::default(),
+            tcp_dns_down_until: 0,
             scope,
             stats: Stats::default(),
             ttl: HashMap::new(),
@@ -247,6 +275,32 @@ impl Processor {
     pub fn with_tcp_dns_redirect(mut self, redirect: Redirect) -> Self {
         self.tcp_dns_fallback = Some(redirect);
         self
+    }
+
+    pub fn with_tcp_dns_policy(mut self, policy: TcpDnsPolicy) -> Self {
+        self.tcp_dns_policy = policy;
+        self
+    }
+
+    pub fn tcp_dns_policy(&self) -> TcpDnsPolicy {
+        self.tcp_dns_policy
+    }
+
+    /// Paket, yonlendirilecek yeni bir TCP/53 baglantisi aciyorsa (istemci, sunucu) adresleri.
+    /// Cagiran baglantiya dokunulmamasina karar verirse `leave_tcp_dns` cagirip paketi
+    /// `process`e vermeden gondermeli.
+    pub fn opens_tcp_dns(&self, p: &[u8]) -> Option<(u128, u128)> {
+        let r = self.tcp_dns_redirect()?;
+        let ip = IpPacket::parse(p)?;
+        let opens = ip.is_tcp() && ip.dst_port == 53 && ip.tcp_flags & (TCP_SYN | TCP_ACK) == TCP_SYN;
+        (opens && r.resolver(ip.v6).is_some()).then(|| (ip.addr_key(p, true), ip.addr_key(p, false)))
+    }
+
+    /// Ayni istemci portunun eski eslemesini siler; baglanti asil hedefine gider.
+    pub fn leave_tcp_dns(&mut self, p: &[u8]) {
+        if let Some(ip) = IpPacket::parse(p) {
+            self.tcp_dns_map.remove(&TcpDnsKey { v6: ip.v6, client_addr: ip.addr_key(p, true), client_port: ip.src_port });
+        }
     }
 
     fn tcp_dns_redirect(&self) -> Option<Redirect> {
@@ -331,7 +385,9 @@ impl Processor {
         }
         if self.tracks_continuation() {
             remote.push(format!(
-                "(tcp and {tls_dst} and tcp.PayloadLength > 0 and tcp.PayloadLength <= {MAX_CONTINUATION_PAYLOAD})"
+                "(tcp and {tls_dst} and tcp.PayloadLength > 0 and \
+                 (tcp.PayloadLength <= {MAX_CONTINUATION_PAYLOAD} or \
+                 (tcp.Psh and tcp.PayloadLength <= {MAX_PUSHED_CONTINUATION_PAYLOAD})))"
             ));
         }
         if cfg.fragment_http && (cfg.fake_packet || cfg.split_tls) {
@@ -915,21 +971,44 @@ impl Processor {
             if self.tcp_dns_map.get(&key).is_some_and(|m| now_ms.saturating_sub(m.tick) > ENTRY_LIFETIME_MS) {
                 self.tcp_dns_map.remove(&key);
             }
-            let exists = self.tcp_dns_map.contains_key(&key);
-            if !exists {
-                if !(is_syn && !is_ack) {
-                    return false;
+            if is_syn && !is_ack {
+                let open = self.tcp_dns_map.get(&key).filter(|m| {
+                    !m.answered && m.seq == ip.tcp_seq && m.port == ip.dst_port && m.addr[..ip.addr_len()] == *ip.dst_addr(p)
+                });
+                if self.tcp_dns_policy.fallback_to_system {
+                    // SYN yanitsiz kaldi: TCP/53 bu agda kapali. Ayni baglanti asil hedefiyle surer.
+                    if open.is_some_and(|m| now_ms.saturating_sub(m.opened) >= MIN_RETRANSMIT_MS) {
+                        self.tcp_dns_down_until = now_ms + TCP_DNS_RETRY_MS;
+                    }
+                    if now_ms < self.tcp_dns_down_until {
+                        self.tcp_dns_map.remove(&key);
+                        return false;
+                    }
                 }
-                if self.tcp_dns_map.len() >= TABLE_LIMIT {
-                    self.evict_oldest_tcp_dns();
+                // Baska hedefe ya da yeni baglantiya ait eski esleme (port yeniden kullanildi) yenilenir.
+                if open.is_none() {
+                    if self.tcp_dns_map.len() >= TABLE_LIMIT {
+                        self.evict_oldest_tcp_dns();
+                    }
+                    let mut addr = [0; 16];
+                    addr[..ip.addr_len()].copy_from_slice(ip.dst_addr(p));
+                    self.tcp_dns_map.insert(
+                        key,
+                        TcpDnsMapping {
+                            addr,
+                            port: ip.dst_port,
+                            tick: now_ms,
+                            seq: ip.tcp_seq,
+                            opened: now_ms,
+                            client_fin: false,
+                            server_fin: false,
+                            answered: false,
+                        },
+                    );
+                    self.stats.dns_redirected += 1;
                 }
-                let mut addr = [0; 16];
-                addr[..ip.addr_len()].copy_from_slice(ip.dst_addr(p));
-                self.tcp_dns_map.insert(
-                    key,
-                    TcpDnsMapping { addr, port: ip.dst_port, tick: now_ms, client_fin: false, server_fin: false, answered: false },
-                );
-                self.stats.dns_redirected += 1;
+            } else if !self.tcp_dns_map.contains_key(&key) {
+                return false;
             }
             ip.set_dst_addr(p, resolver);
             ip.set_dst_port(p, tcp_port);
@@ -957,6 +1036,10 @@ impl Processor {
             ip.set_src_port(p, m.port);
             if is_syn_ack && !m.answered {
                 self.stats.dns_answered += 1;
+            }
+            // Baglanti reddedildi: Windows'un yeniden denemesi asil hedefine gitsin.
+            if is_rst && !m.answered {
+                self.tcp_dns_down_until = now_ms + TCP_DNS_RETRY_MS;
             }
             let mut evict = is_rst;
             if let Some(m) = self.tcp_dns_map.get_mut(&key) {
@@ -1238,7 +1321,6 @@ mod tests {
             (all, "skip.custom.example", Verdict::Pass),
         ] {
             let mut proc = Processor::new(crate::presets::DEFAULT.config(), DnsMode::Off, scope);
-            assert!(proc.build_filter().contains("tcp.PayloadLength <= 1400"));
             let hello = fakes::build_client_hello(host, 1440 + 1350, true);
             let packet = |start, end| tcp(&[1; 4], &[2; 4], (50000, 443), TCP_ACK, start as u32, &hello[start..end]);
             let mut out = Output::default();
@@ -1247,6 +1329,38 @@ mod tests {
             assert_eq!(IpPacket::parse(&tail).unwrap().payload_len, 1350);
             assert_eq!(proc.process(&mut tail, true, 1, &mut out), expected, "{host}");
             assert_eq!(out.len(), if expected == Verdict::Replace { 2 } else { 0 });
+        }
+    }
+
+    /// MSS'i 1400 ve altinda olan sunuculara yukleme motora ugramamali; ClientHello'nun
+    /// son parcasi (PSH) ise 1400 bayta kadar yakalanmali.
+    #[test]
+    #[cfg(windows)]
+    fn bulk_upload_is_not_captured_but_final_hello_segment_is() {
+        const PSH: u8 = 0x08;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/windivert/2.2");
+        windivert::load(&dir).unwrap();
+        let filter = Processor::new(crate::presets::DEFAULT.config(), DnsMode::Off, Scope::default()).build_filter();
+        windivert::compile_filter(&filter, windivert::Layer::Network).unwrap();
+        for v6 in [false, true] {
+            let (src, dst) = if v6 { (vec![0x24; 16], vec![0x26; 16]) } else { (vec![9; 4], vec![8; 4]) };
+            let mut addr = windivert::Address::default();
+            addr.set_ipv6(v6);
+            addr.set_outbound(true);
+            for (len, flags, captured) in [
+                (600, TCP_ACK, true),
+                (1200, TCP_ACK, true),
+                (1201, TCP_ACK, false),
+                (1324, TCP_ACK, false),
+                (1392, TCP_ACK, false),
+                (1400, TCP_ACK, false),
+                (1201, TCP_ACK | PSH, true),
+                (1400, TCP_ACK | PSH, true),
+                (1401, TCP_ACK | PSH, false),
+            ] {
+                let p = tcp(&src, &dst, (50000, 443), flags, 1, &vec![0x55; len]);
+                assert_eq!(windivert::eval_filter(&filter, &p, &addr), captured, "v6={v6} {len} bayt, bayrak {flags:#x}");
+            }
         }
     }
 
@@ -1345,6 +1459,76 @@ mod tests {
                 assert_eq!(proc.process(&mut late, false, 21 + ENTRY_LIFETIME_MS, &mut out), Verdict::Pass);
             }
         }
+    }
+
+    fn tcp_dns_processor(policy: TcpDnsPolicy) -> Processor {
+        let redirect = Redirect { v4: Some(([1; 4], 53)), v6: None };
+        Processor::new(DpiConfig::default(), DnsMode::Intercept, Scope::all()).with_tcp_dns_redirect(redirect).with_tcp_dns_policy(policy)
+    }
+
+    #[test]
+    fn silent_or_refused_tcp_dns_falls_back_to_the_original_server() {
+        let syn = |port: u16, seq| tcp(&[3; 4], &[4; 4], (port, 53), TCP_SYN, seq, &[]);
+        let mut out = Output::default();
+        // Sessiz engel: ayni SYN'in yeniden gonderimi asil hedefine gider.
+        let mut proc = tcp_dns_processor(TcpDnsPolicy::default());
+        assert_eq!(proc.process(&mut syn(50000, 1), true, 0, &mut out), Verdict::Modified);
+        assert_eq!(proc.process(&mut syn(50000, 1), true, MIN_RETRANSMIT_MS - 1, &mut out), Verdict::Modified);
+        let mut again = syn(50000, 1);
+        assert_eq!(proc.process(&mut again, true, 1_000, &mut out), Verdict::Pass);
+        assert_eq!(IpPacket::parse(&again).unwrap().dst_addr(&again), [4; 4]);
+        let mut data = tcp(&[3; 4], &[4; 4], (50000, 53), TCP_ACK, 2, b"query");
+        assert_eq!(proc.process(&mut data, true, 1_010, &mut out), Verdict::Pass, "akisin devami da asil hedefine");
+        assert_eq!(proc.process(&mut syn(50001, 7), true, 2_000, &mut out), Verdict::Pass, "sonraki baglanti beklememeli");
+        assert_eq!(proc.process(&mut syn(50002, 7), true, 1_000 + TCP_DNS_RETRY_MS, &mut out), Verdict::Modified, "sonra yeniden denenir");
+
+        // Reddedilen baglanti.
+        let mut proc = tcp_dns_processor(TcpDnsPolicy::default());
+        assert_eq!(proc.process(&mut syn(50000, 1), true, 0, &mut out), Verdict::Modified);
+        let mut rst = tcp(&[1; 4], &[3; 4], (53, 50000), TCP_RST | TCP_ACK, 0, &[]);
+        assert_eq!(proc.process(&mut rst, false, 10, &mut out), Verdict::Modified);
+        assert_eq!(proc.process(&mut syn(50000, 1), true, 500, &mut out), Verdict::Pass);
+
+        // Calisan baglantinin sonradan kapanmasi sunucuyu ulasilamaz saymaz.
+        let mut proc = tcp_dns_processor(TcpDnsPolicy::default());
+        proc.process(&mut syn(50000, 1), true, 0, &mut out);
+        proc.process(&mut tcp(&[1; 4], &[3; 4], (53, 50000), TCP_SYN | TCP_ACK, 0, &[]), false, 10, &mut out);
+        proc.process(&mut tcp(&[1; 4], &[3; 4], (53, 50000), TCP_RST, 1, &[]), false, 20, &mut out);
+        assert_eq!(proc.process(&mut syn(50001, 1), true, 30, &mut out), Verdict::Modified);
+
+        // Kullanici sistem DNS'ine dusmeyi kapattiysa sorgu ISS'ye sizmaz.
+        let mut proc = tcp_dns_processor(TcpDnsPolicy { fallback_to_system: false, ..TcpDnsPolicy::default() });
+        for now in [0, 1_000, 3_000] {
+            assert_eq!(proc.process(&mut syn(50000, 1), true, now, &mut out), Verdict::Modified);
+        }
+    }
+
+    #[test]
+    fn reused_client_port_replies_from_the_new_server() {
+        let mut proc = tcp_dns_processor(TcpDnsPolicy::default());
+        let mut out = Output::default();
+        proc.process(&mut tcp(&[3; 4], &[4; 4], (50000, 53), TCP_SYN, 1, &[]), true, 0, &mut out);
+        proc.process(&mut tcp(&[1; 4], &[3; 4], (53, 50000), TCP_SYN | TCP_ACK, 1, &[]), false, 1, &mut out);
+        proc.process(&mut tcp(&[3; 4], &[5; 4], (50000, 53), TCP_SYN, 9, &[]), true, 2, &mut out);
+        let mut reply = tcp(&[1; 4], &[3; 4], (53, 50000), TCP_SYN | TCP_ACK, 1, &[]);
+        assert_eq!(proc.process(&mut reply, false, 3, &mut out), Verdict::Modified);
+        assert_eq!(IpPacket::parse(&reply).unwrap().src_addr(&reply), [5; 4]);
+    }
+
+    #[test]
+    fn left_tcp_dns_connection_is_not_rewritten() {
+        let mut proc = tcp_dns_processor(TcpDnsPolicy::default());
+        let mut out = Output::default();
+        let syn = tcp(&[3; 4], &[4; 4], (50000, 53), TCP_SYN, 1, &[]);
+        proc.process(&mut syn.clone(), true, 0, &mut out);
+        assert!(proc.opens_tcp_dns(&syn).is_some());
+        proc.leave_tcp_dns(&syn);
+        let mut data = tcp(&[3; 4], &[4; 4], (50000, 53), TCP_ACK, 2, b"query");
+        assert!(proc.opens_tcp_dns(&data).is_none());
+        assert_eq!(proc.process(&mut data, true, 1, &mut out), Verdict::Pass);
+        assert!(proc.opens_tcp_dns(&tcp(&[3; 4], &[4; 4], (50000, 443), TCP_SYN, 1, &[])).is_none());
+        let off = Processor::new(DpiConfig::default(), DnsMode::Off, Scope::all());
+        assert!(off.opens_tcp_dns(&syn).is_none());
     }
 
     #[test]

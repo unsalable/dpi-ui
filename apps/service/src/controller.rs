@@ -498,7 +498,10 @@ impl Controller {
             ),
         };
         let scope = inner.config.build_scope(inner.learned.iter().map(|h| h.host.clone()));
-        let mut processor = Processor::new(method.config.clone(), dns_mode, scope);
+        let mut processor = Processor::new(method.config.clone(), dns_mode, scope).with_tcp_dns_policy(engine::TcpDnsPolicy {
+            fallback_to_system: inner.config.dns.fallback_to_system,
+            skip_on_vpn: inner.config.dns.skip_on_vpn,
+        });
         if let Some(fallback) = tcp_dns_fallback {
             processor = processor.with_tcp_dns_redirect(fallback);
         }

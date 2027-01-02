@@ -15,5 +15,5 @@ pub mod tls;
 pub use config::{DpiConfig, FakePayload};
 pub use output::{ItemKind, OutItem, Output};
 pub use packet::IpPacket;
-pub use processor::{DnsMode, Event, LearnReason, Processor, Redirect, Stats, Verdict};
+pub use processor::{DnsMode, Event, LearnReason, Processor, Redirect, Stats, TcpDnsPolicy, Verdict};
 pub use scope::{HostSet, Scope, ScopeMode};

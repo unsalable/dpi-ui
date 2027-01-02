@@ -144,6 +144,8 @@ fn run(
     let mut panics = 0u32;
     let mut panic_window = Instant::now();
     let mut send_errors = 0u64;
+    let tcp_dns = processor.tcp_dns_policy();
+    let vpn = dns::vpn::VpnDetector::default();
 
     while !stop.load(Ordering::Relaxed) {
         let (len, count) = match handle.recv_batch(&mut buf, &mut addrs) {
@@ -179,6 +181,17 @@ fn run(
 
             let now = started.elapsed().as_millis() as u64;
             let outbound = addr.outbound();
+            // Sifreli DNS'in UDP'de dokunmadigi sorgulara (VPN, yerel ad) TCP'de de dokunulmaz.
+            if outbound
+                && let Some((client, server)) = processor.opens_tcp_dns(pkt)
+                && ((tcp_dns.skip_on_vpn && vpn.is_vpn(addr.if_idx())) || resolver.is_some_and(|r| r.recently_passed(client, server)))
+            {
+                processor.leave_tcp_dns(pkt);
+                if handle.send(pkt, addr).is_err() {
+                    send_errors += 1;
+                }
+                continue;
+            }
             let verdict = match catch_unwind(AssertUnwindSafe(|| processor.process(pkt, outbound, now, &mut out))) {
                 Ok(v) => v,
                 Err(_) => {
