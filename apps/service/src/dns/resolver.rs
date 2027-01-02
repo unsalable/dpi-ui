@@ -15,7 +15,7 @@ use std::time::Instant;
 use engine::IpPacket;
 use windivert::{Address, Handle};
 
-use super::cache::{Cache, NEGATIVE_TTL};
+use super::cache::{Cache, NEGATIVE_TTL, QueryFlags};
 use super::doh::DohClient;
 use super::failover::{Failover, HealthCallback, Server};
 use super::message;
@@ -116,7 +116,8 @@ fn handle_job(s: &Shared, job: DnsJob) {
     s.stats.queries.fetch_add(1, Ordering::Relaxed);
 
     let now = Instant::now();
-    if let Some(mut resp) = s.cache.lock().unwrap().get(&q.name, q.qtype, q.qclass, now) {
+    let flags = QueryFlags::cacheable(&q);
+    if let Some(mut resp) = flags.and_then(|f| s.cache.lock().unwrap().get(&q.name, q.qtype, q.qclass, f, now)) {
         s.stats.cached.fetch_add(1, Ordering::Relaxed);
         message::set_id(&mut resp, q.id);
         return inject(s, &job, &ip, payload, &resp, q.udp_size);
@@ -126,22 +127,22 @@ fn handle_job(s: &Shared, job: DnsJob) {
     let mut upstream = payload.to_vec();
     message::set_id(&mut upstream, 0);
     match s.upstreams.resolve(&upstream) {
-        Ok(mut resp) => {
-            let ttl = match message::rcode(&resp) {
+        Ok(mut resp) if message::valid_response_for(&q, &resp) => {
+            let ttl = match message::extended_rcode(&resp) {
                 Some(0) => message::min_answer_ttl(&resp).unwrap_or(NEGATIVE_TTL),
                 Some(3) => NEGATIVE_TTL,
                 _ => 0,
             };
-            if ttl > 0 {
-                s.cache.lock().unwrap().put(&q.name, q.qtype, q.qclass, &resp, ttl, now);
+            if let Some(flags) = flags.filter(|_| ttl > 0) {
+                s.cache.lock().unwrap().put(&q.name, q.qtype, q.qclass, flags, &resp, ttl, now);
             }
             message::set_id(&mut resp, q.id);
             return inject(s, &job, &ip, payload, &resp, q.udp_size);
         }
-        Err(e) if e.tried => {
+        Err(e) if !e.tried => {}
+        Ok(_) | Err(_) => {
             s.stats.failures.fetch_add(1, Ordering::Relaxed);
         }
-        Err(_) => {}
     }
     if s.opts.fallback_to_system {
         pass_through(s, &job);

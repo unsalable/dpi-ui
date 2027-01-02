@@ -32,7 +32,7 @@ mod doh {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use dnsclient::cache::{Cache, NEGATIVE_TTL};
+    use dnsclient::cache::{Cache, NEGATIVE_TTL, QueryFlags};
     use dnsclient::doh::DohClient;
     use dnsclient::failover::Failover;
     use dnsclient::message;
@@ -62,16 +62,22 @@ mod doh {
 
         fn lookup(&self, name: &str, qtype: u16) -> Result<Vec<IpAddr>, String> {
             let now = Instant::now();
-            if let Some(resp) = self.cache.lock().unwrap().get(name, qtype, 1, now) {
+            let flags = QueryFlags::recursive();
+            if let Some(resp) = self.cache.lock().unwrap().get(name, qtype, 1, flags, now) {
                 return Ok(message::answer_addrs(&resp));
             }
-            let resp = self.servers.resolve(&message::build_query(name, qtype)).map_err(|e| e.message)?;
-            let ttl = match message::rcode(&resp) {
+            let query = message::build_query(name, qtype);
+            let parsed = message::parse_query(&query).ok_or("Geçersiz DNS sorgusu")?;
+            let resp = self.servers.resolve(&query).map_err(|e| e.message)?;
+            if !message::valid_response_for(&parsed, &resp) {
+                return Err("Geçersiz DNS yanıtı".into());
+            }
+            let ttl = match message::extended_rcode(&resp) {
                 Some(0) => message::min_answer_ttl(&resp).unwrap_or(NEGATIVE_TTL),
                 Some(3) => NEGATIVE_TTL,
                 other => return Err(format!("DNS yanıt kodu {other:?}")),
             };
-            self.cache.lock().unwrap().put(name, qtype, 1, &resp, ttl, now);
+            self.cache.lock().unwrap().put(name, qtype, 1, flags, &resp, ttl, now);
             Ok(message::answer_addrs(&resp))
         }
     }
@@ -100,7 +106,8 @@ mod doh {
 
         fn lookup(&self, name: &str, qtype: u16) -> Result<Vec<IpAddr>, String> {
             let now = Instant::now();
-            if let Some(resp) = self.cache.lock().unwrap().get(name, qtype, 1, now) {
+            let flags = QueryFlags::recursive();
+            if let Some(resp) = self.cache.lock().unwrap().get(name, qtype, 1, flags, now) {
                 return Ok(message::answer_addrs(&resp));
             }
             let mut query = message::build_query(name, qtype);
@@ -108,6 +115,7 @@ mod doh {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
             let id = ((nanos >> 4) ^ std::process::id()) as u16 ^ 0x5a5a;
             message::set_id(&mut query, id);
+            let parsed = message::parse_query(&query).ok_or("Geçersiz DNS sorgusu")?;
             let mut last = String::from("yanıt yok");
             for server in &self.servers {
                 let bind: SocketAddr = if server.is_ipv4() { "0.0.0.0:0".parse().unwrap() } else { "[::]:0".parse().unwrap() };
@@ -123,7 +131,16 @@ mod doh {
                     if from != *server || n < 12 || resp[..2] != id.to_be_bytes() {
                         continue;
                     }
-                    let ttl = match message::rcode(resp) {
+                    // Kesilmis (TC=1) yanit: ayni sorguya baska paket gelmez,
+                    // zaman asimini beklemeden bu sunucudan vazgec.
+                    if resp[2] & 0x02 != 0 {
+                        last = "DNS yanıtı kesildi (TC)".into();
+                        break;
+                    }
+                    if !message::valid_response_for(&parsed, resp) {
+                        continue;
+                    }
+                    let ttl = match message::extended_rcode(resp) {
                         Some(0) => message::min_answer_ttl(resp).unwrap_or(NEGATIVE_TTL),
                         Some(3) => NEGATIVE_TTL,
                         other => {
@@ -131,7 +148,7 @@ mod doh {
                             break;
                         }
                     };
-                    self.cache.lock().unwrap().put(name, qtype, 1, resp, ttl, now);
+                    self.cache.lock().unwrap().put(name, qtype, 1, flags, resp, ttl, now);
                     return Ok(message::answer_addrs(resp));
                 }
             }
